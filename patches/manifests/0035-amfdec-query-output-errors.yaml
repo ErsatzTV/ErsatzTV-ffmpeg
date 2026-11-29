@@ -1,0 +1,67 @@
+id: amfdec-query-output-errors
+patch: 0035-avcodec-amfdec-fail-on-query-output-errors.patch
+based_on: n8.1.2
+status: local
+upstream:
+  issue: null
+  # Not reported. amfdec.c in origin/master (21ae927dc6, 2026-11-12) still logs
+  # "Unknown result from QueryOutput" and returns EAGAIN.
+  commits: []
+dependencies:
+  - amfdec-leading-frames     # context lines from 0028 in init, flush and amf_decode_frame
+platforms:
+  - windows-amf
+  - linux-amf                 # same decoder code; the Linux runtime is untested
+reproducer: tests/amfdec-query-output-errors.sh
+samples:
+  - samples/vp9-320x240.webm  # samples/make-vp9-320x240.sh
+failure_without_patch:
+  - "[vp9_amf] Unknown result from QueryOutput 18"
+  - "Assertion pkt failed at fftools/ffmpeg_dec.c:760"
+  - "ErsatzTV next: the amf source_video_codec VP9 case never exits (30 s test timeout)"
+success_with_patch:
+  - "[vp9_amf] Failed to receive a decoded frame: AMF error 18"
+  - "[vp9_amf] The AMF runtime may not support copy_output for this codec"
+  - "ffmpeg exits 69 (decode error rate exceeded) within a second"
+notes:
+  - "MECHANISM: with copy_output, the Raven Ridge runtime fails to allocate
+     every VP9 output copy (CreateTexture2D E_INVALIDARG in
+     CreateNativeSurface, then AllocPictureBuffer and GetSurfaceToRender), and
+     QueryOutput returns AMF_DIRECTX_FAILED (18). 8-bit and 10-bit VP9 fail at
+     every size tried (320x240 to 1080p); H.264 and HEVC with copy_output, and
+     VP9 without it, decode normally. amf_decode_frame logged any result other
+     than OK, REPEAT and EOF as unknown and returned EAGAIN, so ffmpeg either
+     hung or, once flushing, tripped the pkt assertion in ffmpeg_dec.c."
+  - "The error is sticky until flush: AVERROR_EXTERNAL once, then
+     AVERROR_EOF. fftools calls receive_frame again after a decode error, even
+     while flushing (ffmpeg_dec.c continues the loop), so returning the error
+     on every call would spin forever on a runtime that never reaches EOF. With
+     the default -max_error_rate, ffmpeg then exits 69."
+  - "The same branch also caught AMF_FAIL from a failed AMFSurface to AVFrame
+     conversion, which silently dropped that frame. That is now fatal too."
+  - "Not a recovery: turning SurfaceCopy off and calling ReInit would lose the
+     failed frame and the DPB, and undo the copy_output the caller asked for.
+     The runtime fails from the first frame, so callers should avoid
+     copy_output for VP9 on affected runtimes instead."
+  - "AMF documents OK, REPEAT, EOF, NO_DEVICE and INVALID_ARG for QueryOutput.
+     AMF_NEED_MORE_INPUT is now treated like REPEAT, as the SubmitInput check
+     already does; no runtime has been seen returning it from QueryOutput."
+  - "RDNA2 (driver 32.0.21045.5002) decodes VP9 with copy_output, so the
+     reproducer's copy case skips there; Polaris has no VP9 decode."
+last_verified:
+  version: n8.1.2
+  date: 2026-11-28
+  builds:
+    without_patch: n8.1.2-etv.10               # main 8e4ccc1 is the release commit, no code change since
+    with_patch: n8.1.2-etv.dev.00350001        # local win64 build, main 8e4ccc1 + 0035
+  how: >-
+    tests/amfdec-query-output-errors.sh on Windows 11 through d3d11va. Ryzen 3
+    PRO 2300U, Radeon Vega 6 (Raven Ridge, 1002:15dd), driver 31.0.21927.4000:
+    unpatched, copy fails (Unknown result 18, then the pkt assertion) and
+    nocopy decodes 30/30; patched, copy exits 69 with the error and the hint
+    after 0 frames, nocopy 30/30. The ErsatzTV next amf VP9 pipeline (HLS,
+    h264_amf, -copy_output 1) times out unpatched and exits 69 after 301 ms
+    patched. RX 6600M (Navi 23, 1002:73ff) and Radeon 680M (Rembrandt,
+    1002:1681), driver 32.0.21045.5002, patched: copy skips (30/30 with
+    copy_output), nocopy 30/30.
+remove_when: "Upstream amfdec returns an error for QueryOutput failures instead of EAGAIN"
