@@ -1,9 +1,9 @@
 {
-  "fork_commit": "bbd45671594a3c1e3ea8fc0007bd9d2bb00ccd8b",
+  "fork_commit": "b5c2c27857aa5732f1ca7906ffd888bcfbbcfd26",
   "variant": "gpl 8.1",
   "images": {
-    "linux64": "ghcr.io/ersatztv/ffmpeg-builds/linux64-gpl-8.1@sha256:a8a0e3f004c635057676207397e9dd199b746f1fd41704110404af84644f53ba",
-    "linuxarm64": "ghcr.io/ersatztv/ffmpeg-builds/linuxarm64-gpl-8.1@sha256:772237735b9d57273f64672752467ad37048d066b38efb3d8924b2d353ff2d0d",
-    "win64": "ghcr.io/ersatztv/ffmpeg-builds/win64-gpl-8.1@sha256:27d8e42ac9a81cbc73085e1981545dec82f05424a74531deab18d880a74b39ef"
+    "linux64": "ghcr.io/ersatztv/ffmpeg-builds/linux64-gpl-8.1@sha256:efcd9567835ffecc5de4adada0c1899455a0dd9d79d1e4ab719025a09be0b178",
+    "linuxarm64": "ghcr.io/ersatztv/ffmpeg-builds/linuxarm64-gpl-8.1@sha256:b8e86b1bccd968c5ebbaff13adee61da4f47bec087b917427eeba2bfee5bfb63",
+    "win64": "ghcr.io/ersatztv/ffmpeg-builds/win64-gpl-8.1@sha256:f04a533e75281baf5c062d5ddefb0d0662a1a3a57933faab3b37ce45e5265c60"
   }
 }
