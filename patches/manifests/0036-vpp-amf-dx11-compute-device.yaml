@@ -1,0 +1,71 @@
+id: vpp-amf-dx11-compute-device
+patch: 0036-lavfi-vf_vpp_amf-use-dx11-compute-device.patch
+based_on: n8.1.2
+status: local
+upstream:
+  issue: null
+  # Not reported. vf_vpp_amf.c in origin/master (21ae927dc6, 2026-11-12) still
+  # does not set AMF_VIDEO_CONVERTER_COMPUTE_DEVICE; its new acceleration=vpe
+  # option selects the VPE engine, not the compute device.
+  commits: []
+dependencies: []
+platforms:
+  - windows-amf
+reproducer: tests/vpp-amf-dx11-compute-device.sh
+samples:
+  - samples/h264-1920x1080-coded-1088.mkv   # shared with 0001 and 0009
+failure_without_patch:
+  - "FAIL: scale - ffmpeg loaded amdocl64.dll opencl.dll; vpp_amf ran on OpenCL, 0036 is missing"
+  - "GCN5 Vega APU under system memory pressure: crash 0xC0000005 in opencl.dll (clRetainMemObject) called from amfrtdrv64.dll inside QueryOutput"
+  - "[Parsed_vpp_amf_0] QueryOutput() failed with error 1 (exit -1313558101)"
+success_with_patch:
+  - "PASS: scale - 150 frames, opencl.dll and amdocl64.dll never loaded"
+  - "vpp_amf runs cleanly under the same memory pressure"
+notes:
+  - "MECHANISM: vf_vpp_amf never sets AMF_VIDEO_CONVERTER_COMPUTE_DEVICE, so
+     it stays at AMF_MEMORY_UNKNOWN (auto). On the Polaris/Vega driver branch
+     (31.0.219xx), auto runs AMFVideoConverter on OpenCL and loads opencl.dll
+     and amdocl64.dll. On Raven Ridge (Radeon Vega 6, 1002:15dd; drivers
+     31.0.21925.1001 and 31.0.21927.4000, amdocl64.dll 10.0.3584.0), under
+     system memory pressure amfrtdrv64.dll passes an invalid cl_mem to
+     clRetainMemObject inside QueryOutput and crashes with 0xC0000005, or
+     QueryOutput returns AMF_FAIL. The OpenCL path is the bug; the patch
+     avoids it rather than fixing it."
+  - "AMF_MEMORY_DX11 keeps the converter on DX11. Output is bit-identical to
+     auto (framemd5) on Vega 6 and Radeon Pro WX 3200 (Polaris, driver
+     31.0.21924.61) for bilinear and bicubic scaling, the scale + pad chain,
+     explicit bt709 color properties, and PQ P010 passthrough. It is also
+     slightly faster with less CPU (no DX11/OpenCL interop)."
+  - "RDNA2 (RX 6600M and Radeon 680M, driver 32.0.21045.5002) already picks
+     DX11 on auto, so the patch changes nothing there and the reproducer
+     passes without it."
+  - "AMF_MEMORY_COMPUTE_FOR_DX11 (9) is a deprecated alias for
+     AMF_MEMORY_OPENCL in the SDK headers and crashes in Init on Vega 6; do
+     not use it."
+  - "Gated on AMFContext::GetDX11Device being non-NULL, so DX9 and Vulkan
+     contexts keep auto. If the runtime rejects the property, the filter
+     logs a warning and continues on auto instead of failing."
+  - "The reproducer only checks the cause (OpenCL modules loaded during
+     vpp_amf). Reproducing the crash needs several minutes of system memory
+     pressure at 1x on a Vega APU, which is too slow and too
+     machine-dependent for a script."
+last_verified:
+  version: n8.1.2
+  date: 2026-12-01
+  builds:
+    without_patch: n8.1.2-etv.10               # main 3460b82 is the 8.1.2-11 release commit, no vf_vpp_amf change since
+    with_patch: n8.1.2-etv.dev.00360001        # local win64 build, main 3460b82 + 0036
+  how: >-
+    tests/vpp-amf-dx11-compute-device.sh on Windows 11 through d3d11va.
+    Unpatched: FAIL (opencl.dll and amdocl64.dll loaded) on Radeon Vega 6
+    (Raven Ridge, 1002:15dd, driver 31.0.21927.4000) and Radeon Pro WX 3200
+    (Polaris, driver 31.0.21924.61); PASS on RX 6600M (Navi 23, 1002:73ff) and
+    Radeon 680M (Rembrandt, 1002:1681), driver 32.0.21045.5002, which already
+    use DX11. Patched: PASS on all four. framemd5 of six vpp_amf chains,
+    unpatched against patched: identical on Vega 6, WX 3200 and RX 6600M.
+    Memory pressure on Vega 6 (5 GB resident hog + 1.5 GB alloc/free churn,
+    1080p H.264 -> vpp_amf 1280x544 + pad -> h264_amf at 1x): unpatched failed
+    in 145 s (QueryOutput error 1) and 68 s (0xC0000005); an earlier build of
+    this patch, with a fatal SetProperty check, ran 10 min cleanly alongside
+    them.
+remove_when: "Upstream vf_vpp_amf sets AMF_VIDEO_CONVERTER_COMPUTE_DEVICE to AMF_MEMORY_DX11 on DX11 contexts"
