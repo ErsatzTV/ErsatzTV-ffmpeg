@@ -1,0 +1,64 @@
+id: vulkan-frame-lock-order
+patch: 0037-avutil-vulkan-lock-shared-frames-in-a-fixed-order.patch
+based_on: n8.1.2
+status: local
+upstream:
+  issue: null
+  # Not reported. In origin/master (21ae927dc6) ff_vk_decode_frame() still adds
+  # the output and then each reference with ff_vk_exec_add_dep_frame(), and
+  # ff_vk_filter_process_Nin() still adds out, then each input. b3ee8c8920
+  # moves DISTINCT-mode DPB images out of the frame machinery, but COINCIDE-mode
+  # outputs remain ordinary frames, so it does not help NVIDIA.
+  commits: []
+dependencies: []
+platforms:
+  - linux-vulkan                # decoders reporting reuse_dst_dpb (COINCIDE),
+  - windows-vulkan              # e.g. NVIDIA; RADV (dedicated_dpb) never hangs
+reproducer: tests/vulkan-frame-lock-order.sh
+samples: []                     # synthetic lavfi source, encoded with libx264
+failure_without_patch:
+  - "reproducer: runs hang until the time limit; exits 1"
+  - "ffmpeg stops after a few frames with no error. -threads 1 (as next uses
+     with an accel) hangs; the default thread count did not hang in 6 runs"
+  - "gdb: the decoder thread (ff_vk_decode_frame) and the filter thread
+     (ff_vk_filter_process_Nin) both wait in pthread_mutex_lock inside
+     ff_vk_exec_add_dep_frame; the encoder thread waits for frames"
+success_with_patch:
+  - "every run finishes; reproducer exits 0"
+notes:
+  - "MECHANISM: ff_vk_exec_add_dep_frame() locks each frame as it is added and
+     keeps the lock until ff_vk_exec_submit(). When the decoder reports
+     VK_VIDEO_DECODE_CAPABILITY_DPB_AND_OUTPUT_COINCIDE_BIT_KHR (ffmpeg logs
+     'Decode modes: reuse_dst_dpb'), its references are frames it already
+     returned. bwdif_vulkan holds prev, cur and next and locks them oldest
+     first; the decoder locks its references in slot order, which for H.264
+     P-frames is newest first. Each thread then holds a lock the other wants."
+  - "The patch adds ff_vk_exec_add_dep_frames(), which locks a set of frames in
+     address order, and uses it for the decoder's output, DPB image and
+     references and for ff_vk_filter_process_Nin()'s output and inputs. The
+     decoder's ff_vk_exec_mirror_sem_value() calls keep their old rule: only
+     the first occurrence of a frame, in the old add order."
+  - "Only Vulkan decode -> temporal Vulkan filter -> Vulkan encode hung. The
+     same chain ending in hwdownload (null or libx264), and software decode +
+     hwupload -> bwdif_vulkan -> h264_vulkan, never hung. On the RTX 4070 SUPER a
+     libplacebo pass between bwdif_vulkan and the encoder still hung (5/8)."
+  - "scdet_vulkan locks prev and cur with separate ff_vk_exec_add_dep_frame()
+     calls and is exposed the same way. It is not changed here; ErsatzTV does
+     not use it."
+last_verified:
+  version: n8.1.2
+  date: 2026-12-03
+  builds:
+    without_patch: n8.1.2-etv.dev.ee51ee20     # CI run 46727901418, main ee51ee2
+    with_patch: n8.1.2-etv.dev.00370001        # local linux64 and win64 builds, main ee51ee2 + 0037
+  how: >-
+    tests/vulkan-frame-lock-order.sh (30 s limit per run). Arch Linux, RTX
+    4070 SUPER, driver 620.73.04 (reuse_dst_dpb): unpatched 6/8 runs hung
+    (during another build), then 6/6 on an idle machine; patched 20/20
+    finished. Windows 11, Quadro P620 (reuse_dst_dpb), run through Git Bash:
+    unpatched 8/8 hung; patched 20/20 finished. ErsatzTV next's ffpipeline
+    Vulkan suite with the patched linux64 build on RX 9060 XT (RADV,
+    dedicated_dpb): 623/623, the same as unpatched. Before the patch, the same
+    suite with bwdif_vulkan on the P620 hung 2 of 623 tests, both 1080i H.264
+    deinterlacing.
+remove_when: "Upstream locks frames shared between execution contexts in a consistent order, or stops holding frame locks across command recording"

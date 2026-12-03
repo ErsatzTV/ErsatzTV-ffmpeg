@@ -1,0 +1,182 @@
+ff_vk_exec_add_dep_frame() locks each frame as it is added and keeps the
+lock until submission. When the decoder's output and DPB images coincide
+(VK_VIDEO_DECODE_CAPABILITY_DPB_AND_OUTPUT_COINCIDE_BIT_KHR, e.g.
+NVIDIA), its references are frames it already returned. A temporal
+filter such as bwdif_vulkan holds several of them as inputs and locks
+them oldest first, while the decoder locks its references in slot order,
+usually newest first. Each thread then waits for a lock the other holds,
+and ffmpeg hangs with no error.
+
+Add ff_vk_exec_add_dep_frames(), which locks a set of frames in address
+order, and use it for the decoder's output and references and for the
+inputs of ff_vk_filter_process_Nin().
+
+diff --git a/libavutil/vulkan.h b/libavutil/vulkan.h
+--- a/libavutil/vulkan.h
++++ b/libavutil/vulkan.h
+@@ -525,6 +525,16 @@
+ int ff_vk_exec_add_dep_frame(FFVulkanContext *s, FFVkExecContext *e, AVFrame *f,
+                              VkPipelineStageFlagBits2 wait_stage,
+                              VkPipelineStageFlagBits2 signal_stage);
++/**
++ * Add several frames as dependencies. Frames stay locked until submission,
++ * so use this, not repeated ff_vk_exec_add_dep_frame() calls, to add frames
++ * another execution context may hold: it locks them in a fixed order.
++ * NULL entries and duplicates are skipped.
++ */
++int ff_vk_exec_add_dep_frames(FFVulkanContext *s, FFVkExecContext *e,
++                              AVFrame **f, int nb_f,
++                              VkPipelineStageFlagBits2 wait_stage,
++                              VkPipelineStageFlagBits2 signal_stage);
+ int ff_vk_exec_add_dep_sw_frame(FFVulkanContext *s, FFVkExecContext *e,
+                                 AVFrame *f);
+ void ff_vk_exec_update_frame(FFVulkanContext *s, FFVkExecContext *e, AVFrame *f,
+diff --git a/libavutil/vulkan.c b/libavutil/vulkan.c
+--- a/libavutil/vulkan.c
++++ b/libavutil/vulkan.c
+@@ -857,6 +857,39 @@
+     return 0;
+ }
+ 
++int ff_vk_exec_add_dep_frames(FFVulkanContext *s, FFVkExecContext *e,
++                              AVFrame **f, int nb_f,
++                              VkPipelineStageFlagBits2 wait_stage,
++                              VkPipelineStageFlagBits2 signal_stage)
++{
++    AVFrame *sorted[64];
++    int nb_sorted = 0;
++
++    if (nb_f > FF_ARRAY_ELEMS(sorted))
++        return AVERROR(EINVAL);
++
++    /* Lock by address: a decoder locks its references while a filter
++     * locks the same frames as inputs, and any other order can deadlock. */
++    for (int i = 0; i < nb_f; i++) {
++        int j;
++        if (!f[i])
++            continue;
++        for (j = nb_sorted; j > 0 && (uintptr_t)sorted[j - 1]->data[0] > (uintptr_t)f[i]->data[0]; j--)
++            sorted[j] = sorted[j - 1];
++        sorted[j] = f[i];
++        nb_sorted++;
++    }
++
++    for (int i = 0; i < nb_sorted; i++) {
++        int err = ff_vk_exec_add_dep_frame(s, e, sorted[i],
++                                           wait_stage, signal_stage);
++        if (err < 0)
++            return err;
++    }
++
++    return 0;
++}
++
+ void ff_vk_exec_update_frame(FFVulkanContext *s, FFVkExecContext *e, AVFrame *f,
+                              VkImageMemoryBarrier2 *bar, uint32_t *nb_img_bar)
+ {
+diff --git a/libavcodec/vulkan_decode.c b/libavcodec/vulkan_decode.c
+--- a/libavcodec/vulkan_decode.c
++++ b/libavcodec/vulkan_decode.c
+@@ -501,6 +501,8 @@
+ 
+     VkImageMemoryBarrier2 img_bar[37];
+     int nb_img_bar = 0;
++    AVFrame *deps[2 + 36];
++    int nb_deps = 0;
+     size_t data_size = FFALIGN(vp->slices_size,
+                                ctx->caps.minBitstreamBufferSizeAlignment);
+ 
+@@ -554,9 +556,17 @@
+     if (err < 0)
+         return err;
+ 
+-    err = ff_vk_exec_add_dep_frame(&ctx->s, exec, pic,
+-                                   VK_PIPELINE_STAGE_2_VIDEO_DECODE_BIT_KHR,
+-                                   VK_PIPELINE_STAGE_2_VIDEO_DECODE_BIT_KHR);
++    /* References may be locked by a filter holding them as inputs, so add
++     * them together with the output to lock all of them in a fixed order. */
++    deps[nb_deps++] = pic;
++    deps[nb_deps++] = vp->dpb_frame;
++    if (!layered_dpb)
++        for (int i = 0; i < vp->decode_info.referenceSlotCount; i++)
++            deps[nb_deps++] = rvkp[i]->dpb_frame ? rvkp[i]->dpb_frame : rpic[i];
++
++    err = ff_vk_exec_add_dep_frames(&ctx->s, exec, deps, nb_deps,
++                                    VK_PIPELINE_STAGE_2_VIDEO_DECODE_BIT_KHR,
++                                    VK_PIPELINE_STAGE_2_VIDEO_DECODE_BIT_KHR);
+     if (err < 0)
+         return err;
+ 
+@@ -589,15 +599,6 @@
+     ff_vk_exec_update_frame(&ctx->s, exec, pic,
+                             &img_bar[nb_img_bar], &nb_img_bar);
+ 
+-    /* Reference for the current image, if existing and not layered */
+-    if (vp->dpb_frame) {
+-        err = ff_vk_exec_add_dep_frame(&ctx->s, exec, vp->dpb_frame,
+-                                       VK_PIPELINE_STAGE_2_VIDEO_DECODE_BIT_KHR,
+-                                       VK_PIPELINE_STAGE_2_VIDEO_DECODE_BIT_KHR);
+-        if (err < 0)
+-            return err;
+-    }
+-
+     if (!layered_dpb) {
+         /* All references (apart from the current) for non-layered refs */
+ 
+@@ -605,14 +606,13 @@
+             AVFrame *ref_frame = rpic[i];
+             FFVulkanDecodePicture *rvp = rvkp[i];
+             AVFrame *ref = rvp->dpb_frame ? rvp->dpb_frame : ref_frame;
++            int first = 1;
+ 
+-            err = ff_vk_exec_add_dep_frame(&ctx->s, exec, ref,
+-                                           VK_PIPELINE_STAGE_2_VIDEO_DECODE_BIT_KHR,
+-                                           VK_PIPELINE_STAGE_2_VIDEO_DECODE_BIT_KHR);
+-            if (err < 0)
+-                return err;
++            /* deps[] keeps the add order: output, its DPB image, references */
++            for (int j = 0; j < 2 + i && first; j++)
++                first = !deps[j] || deps[j]->data[0] != ref->data[0];
+ 
+-            if (err == 0) {
++            if (first) {
+                 err = ff_vk_exec_mirror_sem_value(&ctx->s, exec,
+                                                   &rvp->sem, &rvp->sem_value,
+                                                   ref);
+diff --git a/libavfilter/vulkan_filter.c b/libavfilter/vulkan_filter.c
+--- a/libavfilter/vulkan_filter.c
++++ b/libavfilter/vulkan_filter.c
+@@ -413,6 +413,7 @@
+     FFVulkanFunctions *vk = &vkctx->vkfn;
+     VkImageView in_views[16][AV_NUM_DATA_POINTERS];
+     VkImageView out_views[AV_NUM_DATA_POINTERS];
++    AVFrame *deps[1 + FF_ARRAY_ELEMS(in_views)];
+     VkImageMemoryBarrier2 img_bar[128];
+     int nb_img_bar = 0;
+     VkImageLayout in_layout = sampler != VK_NULL_HANDLE ?
+@@ -423,17 +424,16 @@
+     FFVkExecContext *exec = ff_vk_exec_get(vkctx, e);
+     ff_vk_exec_start(vkctx, exec);
+ 
+-    /* Add deps and create temporary imageviews */
+-    RET(ff_vk_exec_add_dep_frame(vkctx, exec, out,
+-                                 VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+-                                 VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT));
++    /* Add deps and create temporary imageviews. Inputs may also be held
++     * by another context (e.g. decoder references), so add them at once. */
++    deps[0] = out;
++    memcpy(&deps[1], in, nb_in * sizeof(*in));
++    RET(ff_vk_exec_add_dep_frames(vkctx, exec, deps, 1 + nb_in,
++                                  VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
++                                  VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT));
+     RET(ff_vk_create_imageviews(vkctx, exec, out_views, out, FF_VK_REP_FLOAT));
+-    for (int i = 0; i < nb_in; i++) {
+-        RET(ff_vk_exec_add_dep_frame(vkctx, exec, in[i],
+-                                     VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+-                                     VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT));
++    for (int i = 0; i < nb_in; i++)
+         RET(ff_vk_create_imageviews(vkctx, exec, in_views[i], in[i], FF_VK_REP_FLOAT));
+-    }
+ 
+     /* Update descriptor sets */
+     ff_vk_shader_update_img_array(vkctx, exec, shd, out, out_views, 0, nb_in,
