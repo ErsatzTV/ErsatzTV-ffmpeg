@@ -1,0 +1,53 @@
+id: libplacebo-timing-first
+patch: 0038-lavfi-vf_libplacebo-add-timing-option.patch
+based_on: n8.1.2
+status: local
+upstream:
+  issue: null
+  # Not proposed. origin/master (21ae927dc6) still queues an output frame for
+  # every input frame's timestamp and has no option to follow one input.
+  commits: []
+dependencies: []              # only patch to touch vf_libplacebo.c; applies cleanly
+platforms:
+  - all                       # libavfilter; every build with libplacebo
+reproducer: tests/libplacebo-timing-first.sh
+samples: []                   # synthetic lavfi inputs
+failure_without_patch:
+  - "reproducer: libplacebo has no timing option; ffmpeg fails"
+  - "libplacebo=inputs=2 as an overlay: extra output frames wherever the
+     second input's timestamps fall between the first's (150 main frames
+     became 199 with a 10 fps second input), and output continues after the
+     first input ends"
+success_with_patch:
+  - "timing=first: the output has exactly the first input's frames and
+     timestamps, its frame rate, and ends with it"
+  - "reproducer: 90 main frames; timing=all 139, timing=first 90 with
+     identical pts"
+notes:
+  - "MECHANISM: handle_input() queues an output pts for every frame of every
+     input, activate() renders at the smallest queued pts, and the output ends
+     only when all inputs have ended (nb_active == 0). The output frame rate is
+     the highest input rate."
+  - "FIX: timing=first queues output pts only for input 0, takes the output
+     frame rate and time base from it alone, and forwards input 0's EOF as soon
+     as its queue is empty. The other inputs are still sampled through their
+     pl_queue at each output pts, as before. timing=all is the default and
+     unchanged. The option has no effect with fps set."
+  - "fps= also stops the extra frames, but numbers output frames from 0
+     (frame_count_out), so timestamps restart when ffmpeg rebuilds the filter
+     graph mid-stream (a resolution change), and it forces a constant rate."
+  - "ErsatzTV next uses timing=first for Vulkan-accel overlays (watermarks,
+     graphics, image subtitles) and detects the option; without it, overlays
+     stay in software."
+last_verified:
+  version: n8.1.2
+  date: 2026-12-03
+  builds:
+    without_patch: n8.1.2-etv.dev.d525cca0
+    with_patch: n8.1.2-etv.dev.00380001       # local linux64 build, main 3bd77ad + 0038
+  how: >-
+    Reproducer on Arch Linux, RX 9060 XT (RADV): the unpatched build fails
+    (option not found), the patched build passes. ErsatzTV next's ffpipeline
+    Vulkan suite with the Vulkan overlay change and the patched build: 623/623
+    on the same GPU.
+remove_when: "Upstream libplacebo filter can take output timing from a single input"
