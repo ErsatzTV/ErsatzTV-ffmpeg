@@ -44,10 +44,14 @@ last_verified:
   date: 2026-12-03
   builds:
     without_patch: n8.1.2-etv.dev.d525cca0
-    with_patch: n8.1.2-etv.dev.00380001       # local linux64 build, main 3bd77ad + 0038
+    with_patch:
+      - n8.1.2-etv.dev.00380001                # local linux64 build, main 3bd77ad + 0038
+      - n8.1.2-etv.dev.050e7480                # CI run 47228188437 (this PR), win64
   how: >-
     Reproducer on Arch Linux, RX 9060 XT (RADV): the unpatched build fails
     (option not found), the patched build passes. ErsatzTV next's ffpipeline
-    Vulkan suite with the Vulkan overlay change and the patched build: 623/623
-    on the same GPU.
+    Vulkan suite with the Vulkan overlay change: 623/623 with the patched
+    linux64 build on RX 9060 XT (RADV) and on Arch Linux, RTX 4070 SUPER,
+    driver 620.73.04; Windows 11, Quadro P620, with the CI win64 build: 623/623
+    (622 fixture tests plus the external media test, 32 checks).
 remove_when: "Upstream libplacebo filter can take output timing from a single input"
