@@ -387,21 +387,53 @@ RUN mkdir -p /tmp/ihd/build && \
     make install && \
     strip -d /usr/local/lib/x86_64-linux-gnu/dri/iHD_drv_video.so
 
-# mesa gallium va drivers
+# mesa gallium va drivers and radv/anv vulkan drivers
 # must be built against the libva above: the va frontend gates
 # VASurfaceAttribAlignmentSize behind a compile-time VA_CHECK_VERSION(1, 21, 0),
-# so distro mesa built against an older libva reports no encode alignment
+# so distro mesa built against an older libva reports no encode alignment.
+# ubuntu radv 25.2.8 gives combed bwdif_vulkan output.
+# anv needs mesa_clc, which needs llvm; build it separately so the drivers don't link llvm
+RUN apt-get -yqq update && \
+    apt-get -yq --no-install-recommends install \
+    glslang-tools \
+    libclang-18-dev \
+    libclang-cpp18-dev \
+    libclc-18-dev \
+    libllvmspirvlib-18-dev \
+    llvm-18-dev \
+    spirv-tools && \
+    apt-get clean -y
 RUN mkdir -p /tmp/mesa && \
     curl -Lf \
     https://archive.mesa3d.org/mesa-${MESA}.tar.xz | \
     tar -Jx --strip-components=1 -C /tmp/mesa
 RUN cd /tmp/mesa && \
+    meson setup build-clc \
+    --prefix=/tmp/mesa-clc \
+    --buildtype=release \
+    -Dplatforms= \
+    -Dgallium-drivers= \
+    -Dvulkan-drivers= \
+    -Dmesa-clc=enabled \
+    -Dinstall-mesa-clc=true \
+    -Dopengl=false \
+    -Dgles1=disabled \
+    -Dgles2=disabled \
+    -Dglx=disabled \
+    -Degl=disabled \
+    -Dgbm=disabled \
+    -Dbuild-tests=false && \
+    ninja -C build-clc install
+RUN cd /tmp/mesa && \
+    PATH="/tmp/mesa-clc/bin:${PATH}" \
     meson setup build \
     --prefix=/usr/local \
     --libdir=lib/x86_64-linux-gnu \
     --buildtype=release \
     -Dgallium-drivers=radeonsi,r600,nouveau,virgl \
-    -Dvulkan-drivers= \
+    -Dvulkan-drivers=amd,intel \
+    -Dmesa-clc=system \
+    -Dintel-rt=disabled \
     -Dplatforms= \
     -Dgallium-va=enabled \
     -Dva-libs-path=/usr/local/lib/x86_64-linux-gnu/dri \
@@ -418,7 +450,9 @@ RUN cd /tmp/mesa && \
     -Dgallium-rusticl=false \
     -Dbuild-tests=false && \
     ninja -C build install && \
-    strip -d /usr/local/lib/x86_64-linux-gnu/dri/libgallium_drv_video.so
+    strip -d /usr/local/lib/x86_64-linux-gnu/dri/libgallium_drv_video.so \
+    /usr/local/lib/x86_64-linux-gnu/libvulkan_radeon.so \
+    /usr/local/lib/x86_64-linux-gnu/libvulkan_intel.so
 
 # shaderc
 RUN mkdir -p /tmp/shaderc && \

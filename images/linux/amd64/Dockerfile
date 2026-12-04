@@ -142,8 +142,9 @@ RUN apt-get -yqq update && \
     level-zero libze1 \
     libmfx1 libmfxgen1 libvpl2 \
     libegl-mesa0 libegl1-mesa-dev libgbm1 libgl1-mesa-dev libgl1-mesa-dri \
-    libglapi-mesa libgles2-mesa-dev libglx-mesa0 libigdgmm12 libxatracker2 mesa-va-drivers \
-    mesa-vdpau-drivers mesa-vulkan-drivers va-driver-all vainfo hwinfo clinfo \
+    libglapi-mesa libgles2-mesa-dev libglx-mesa0 libigdgmm12 libxatracker2 \
+    mesa-vdpau-drivers vainfo hwinfo clinfo \
+    libelf1t64 \
     i965-va-driver-shaders \
     ca-certificates \
     expat \
@@ -187,7 +188,7 @@ RUN apt-get -yqq update && \
     rm -rf /tmp/intel && \
     apt-get autoremove -y && \
     apt-get clean -y && \
-    rm /usr/lib/x86_64-linux-gnu/dri/iHD_drv_video.so && \
+    rm -f /usr/lib/x86_64-linux-gnu/dri/iHD_drv_video.so && \
     ln -s /usr/local/lib/x86_64-linux-gnu/dri/iHD_drv_video.so /usr/lib/x86_64-linux-gnu/dri/iHD_drv_video.so && \
     for d in radeonsi r600 nouveau virtio_gpu; do \
     rm -f /usr/lib/x86_64-linux-gnu/dri/${d}_drv_video.so && \
