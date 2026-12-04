@@ -1,0 +1,114 @@
+With several inputs, libplacebo emits an output frame for the timestamp of
+every frame of every input and ends only when all inputs have ended. Used like
+overlay, with a watermark or subtitles as the second input, that adds output
+frames wherever the second input's timestamps fall between the main video's,
+and keeps the output going after the main video ends. fps= avoids the extra
+frames but renumbers the output from 0, which breaks when ffmpeg rebuilds the
+filter graph mid-stream, and forces a constant frame rate.
+
+Add timing=first, which takes the output timestamps, frame rate and end from
+the first input only and draws the other inputs as they are at each of its
+frames, like overlay. The default, timing=all, keeps the current behavior.
+
+diff --git a/doc/filters.texi b/doc/filters.texi
+--- a/doc/filters.texi
++++ b/doc/filters.texi
+@@ -16653,6 +16653,18 @@ instead be passed through to the output unmodified. Otherwise, the input video
+ frames will be interpolated as necessary to rescale the video to the specified
+ target framerate, in a manner as determined by the @option{frame_mixer} option.
+ 
++@item timing
++Which inputs produce output frames when @option{fps} is @code{none}.
++@table @samp
++@item all
++An output frame for the timestamp of every frame of every input. The output
++ends when all inputs have ended. This is the default.
++@item first
++An output frame for each frame of the first input only, with the other inputs
++drawn as they are at that time, like @ref{overlay}. The output takes the frame
++rate of the first input and ends when it ends.
++@end table
++
+ @item format
+ Set the output format override. If unset (the default), frames will be output
+ in the same format as the respective input frames. Otherwise, format conversion
+diff --git a/libavfilter/vf_libplacebo.c b/libavfilter/vf_libplacebo.c
+--- a/libavfilter/vf_libplacebo.c
++++ b/libavfilter/vf_libplacebo.c
+@@ -117,6 +117,12 @@ static const char *const var_names[] = {
+     NULL,
+ };
+ 
++enum {
++    TIMING_ALL,
++    TIMING_FIRST,
++    TIMING_NB,
++};
++
+ enum var_name {
+     VAR_IN_IDX, VAR_IDX,
+     VAR_IN_W,   VAR_IW,
+@@ -196,6 +202,7 @@ typedef struct LibplaceboContext {
+     char *h_expr;
+     char *fps_string;
+     AVRational fps; ///< parsed FPS, or 0/0 for "none"
++    int timing;
+     char *crop_x_expr, *crop_y_expr;
+     char *crop_w_expr, *crop_h_expr;
+     char *pos_x_expr, *pos_y_expr;
+@@ -1217,7 +1224,7 @@ static int handle_input(AVFilterContext *ctx, LibplaceboInput *input)
+         in->opaque = s;
+         pl_queue_push(input->queue, &src);
+ 
+-        if (!s->fps.num) {
++        if (!s->fps.num && (s->timing == TIMING_ALL || input->idx == 0)) {
+             /* Internally queue an output frame for the same PTS */
+             pts = av_rescale_q(in->pts, inlink->time_base, outlink->time_base);
+             av_fifo_write(input->out_pts, &pts, 1);
+@@ -1273,8 +1280,9 @@ static int libplacebo_activate(AVFilterContext *ctx)
+             out_pts = outl->frame_count_out;
+         } else {
+             /* Determine the PTS of the next frame from any active input */
++            const int nb_timed = s->timing == TIMING_FIRST ? 1 : s->nb_inputs;
+             out_pts = INT64_MAX;
+-            for (int i = 0; i < s->nb_inputs; i++) {
++            for (int i = 0; i < nb_timed; i++) {
+                 LibplaceboInput *in = &s->inputs[i];
+                 if (av_fifo_peek(in->out_pts, &pts, 1, 0) >= 0) {
+                     out_pts = FFMIN(out_pts, pts);
+@@ -1286,6 +1294,13 @@ static int libplacebo_activate(AVFilterContext *ctx)
+ 
+             if (retry) /* some inputs are incomplete */
+                 return 0;
++
++            /* The first input has ended; the others no longer matter */
++            if (s->timing == TIMING_FIRST && out_pts == INT64_MAX) {
++                ff_outlink_set_status(outlink, s->inputs[0].status,
++                                      s->inputs[0].status_pts);
++                return 0;
++            }
+         }
+ 
+         /* Update all input queues to the chosen out_pts */
+@@ -1549,9 +1564,10 @@ static int libplacebo_config_output(AVFilterLink *outlink)
+         outlink->time_base = av_inv_q(s->fps);
+     } else {
+         FilterLink *il = ff_filter_link(avctx->inputs[0]);
++        const int nb_timed = s->timing == TIMING_FIRST ? 1 : s->nb_inputs;
+         ol->frame_rate = il->frame_rate;
+         outlink->time_base = avctx->inputs[0]->time_base;
+-        for (int i = 1; i < s->nb_inputs; i++) {
++        for (int i = 1; i < nb_timed; i++) {
+             il = ff_filter_link(avctx->inputs[i]);
+             ol->frame_rate = max_q(ol->frame_rate, il->frame_rate);
+             outlink->time_base = av_gcd_q(outlink->time_base,
+@@ -1607,6 +1623,9 @@ static const AVOption libplacebo_options[] = {
+     { "w", "Output video frame width",  OFFSET(w_expr), AV_OPT_TYPE_STRING, {.str = "iw"}, .flags = STATIC },
+     { "h", "Output video frame height", OFFSET(h_expr), AV_OPT_TYPE_STRING, {.str = "ih"}, .flags = STATIC },
+     { "fps", "Output video frame rate", OFFSET(fps_string), AV_OPT_TYPE_STRING, {.str = "none"}, .flags = STATIC },
++    { "timing", "Inputs whose timestamps produce output frames, if fps is none", OFFSET(timing), AV_OPT_TYPE_INT, {.i64 = TIMING_ALL}, 0, TIMING_NB - 1, STATIC, .unit = "timing" },
++        { "all",   "every input; ends when all inputs end",              0, AV_OPT_TYPE_CONST, {.i64 = TIMING_ALL},   0, 0, STATIC, .unit = "timing" },
++        { "first", "the first input only; ends when the first input ends", 0, AV_OPT_TYPE_CONST, {.i64 = TIMING_FIRST}, 0, 0, STATIC, .unit = "timing" },
+     { "crop_x", "Input video crop x", OFFSET(crop_x_expr), AV_OPT_TYPE_STRING, {.str = "(iw-cw)/2"}, .flags = DYNAMIC },
+     { "crop_y", "Input video crop y", OFFSET(crop_y_expr), AV_OPT_TYPE_STRING, {.str = "(ih-ch)/2"}, .flags = DYNAMIC },
+     { "crop_w", "Input video crop w", OFFSET(crop_w_expr), AV_OPT_TYPE_STRING, {.str = "iw"}, .flags = DYNAMIC },
