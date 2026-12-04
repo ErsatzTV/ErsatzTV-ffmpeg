@@ -188,7 +188,7 @@ RUN apt-get -yqq update && \
     rm -rf /tmp/intel && \
     apt-get autoremove -y && \
     apt-get clean -y && \
-    rm /usr/lib/x86_64-linux-gnu/dri/iHD_drv_video.so && \
+    rm -f /usr/lib/x86_64-linux-gnu/dri/iHD_drv_video.so && \
     ln -s /usr/local/lib/x86_64-linux-gnu/dri/iHD_drv_video.so /usr/lib/x86_64-linux-gnu/dri/iHD_drv_video.so && \
     for d in radeonsi r600 nouveau virtio_gpu; do \
     rm -f /usr/lib/x86_64-linux-gnu/dri/${d}_drv_video.so && \
