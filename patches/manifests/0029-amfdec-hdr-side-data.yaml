@@ -1,6 +1,6 @@
 id: amfdec-hdr-side-data
 patch: 0029-avcodec-amfdec-fix-duplicate-hdr-side-data.patch
-based_on: n8.1.2
+based_on: n9.1
 status: local
 upstream:
   issue: null
@@ -58,6 +58,13 @@ notes:
   - "Only GPUs that decode the PQ format in hardware reach this code. Found on
      AV1 HDR10 in Matroska on an RX 6600M; Polaris has no AV1 decode and skips
      the reproducer."
+  - >-
+    n9.1: bccaf86a89 moved the HDR export into amf_attach_hdr_metadata() and a
+    new public av_amf_attach_hdr_metadata(), and releases the metadata buffer.
+    That helper still uses av_*_create_side_data(), sets min_luminance from
+    the max and has no AV1 conversion, so the patch now only replaces its call
+    in amf_attach_hdr_metadata(). The public helper is left as is (only amfdec
+    calls it in n9.1).
 last_verified:
   version: n8.1.2
   date: 2026-10-29

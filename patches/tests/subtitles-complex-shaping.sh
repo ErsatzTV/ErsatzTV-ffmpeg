@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 #
-# Reproducer for 0034-lavfi-vf_subtitles-expose-shaping-option.patch
+# Reproducer for the dropped 0034-lavfi-vf_subtitles-expose-shaping-option.patch
+# n9.1 has the option upstream (b08c9c5f53); kept as a regression test.
 #
 # Without the patch the subtitles filter always uses libass simple shaping
 # (FriBidi presentation forms), never HarfBuzz. Arabic lam-alef then renders as

@@ -1,0 +1,32 @@
+id: scale-vulkan-texture-size
+patch: 0039-avfilter-scale_vulkan-normalize-sampling-by-the-actual-texture-size.patch
+based_on: n9.1
+status: carried
+upstream:
+  issue: "#26111"   # from the commit's Fixes: line; tracker not checked
+  commits:
+    # master 2026-12-05; not in n9.1 or release/9.1 as of 2026-12-05
+    - 181907dd26  # avfilter/scale_vulkan: normalize sampling by the actual texture size
+dependencies: []
+platforms:
+  - linux-vaapi               # DRM imports of 1080p VAAPI surfaces (1088-high frames context)
+  - linux-vulkan
+  - windows-vulkan
+reproducer: null              # none yet; see notes
+samples: []
+failure_without_patch:
+  - "per the upstream commit: a 1920x1080 image in a 1088-high frames context
+     (DRM import) is sampled as 1088 rows, stretching luma and losing the
+     bottom rows"
+success_with_patch:
+  - "sampling uses the texture's own size"
+notes:
+  - "Regression in n9.1 against 8.1.2: a344f0976c (9.1 only) normalized
+     sampling by the frames context size. Upstream verified on NVIDIA and asks
+     for an Intel VAAPI retest. Not reproduced here yet."
+  - "Straight backport, taken with 0040 and 0041 (same file, same day)."
+last_verified:
+  version: n9.1
+  date: null
+  how: pending
+remove_when: "The build moves to an FFmpeg release that contains 181907dd26"

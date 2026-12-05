@@ -1,6 +1,6 @@
 id: vaapi-encode-surface-alignment
 patch: 0002-vaapi_encode-query-surface-alignment-regardless-of-libva-build-version.patch
-based_on: n8.1.2
+based_on: n9.1
 status: local
 upstream:
   issue: null

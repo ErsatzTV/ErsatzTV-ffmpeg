@@ -1,6 +1,6 @@
 id: vpp-qsv-pad-correctness
 patch: 0010-lavfi-vf_vpp_qsv-pad-honour-colour-matrix-and-range-snap-to-chroma-grid.patch
-based_on: n8.1.2
+based_on: n9.1
 status: local
 upstream:
   issue: null

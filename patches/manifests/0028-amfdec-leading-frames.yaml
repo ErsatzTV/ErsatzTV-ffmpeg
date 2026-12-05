@@ -1,6 +1,6 @@
 id: amfdec-leading-frames
 patch: 0028-avcodec-amfdec-drop-leading-frames-before-the-first-keyframe.patch
-based_on: n8.1.2
+based_on: n9.1
 status: local
 upstream:
   issue: null
@@ -67,6 +67,8 @@ notes:
   - "The reproducer checks software and PSNR exit statuses, fails decoder
      crashes instead of skipping them, rejects empty decodes, and pairs PSNR
      frames by index rather than timestamp."
+  - >-
+    n9.1: amfdec.h context only (dimensions_initialized, 3b55818764).
 last_verified:
   version: n8.1.2
   date: 2026-10-29

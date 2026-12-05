@@ -1,6 +1,6 @@
 id: qsvdec-pkt-dts
 patch: 0024-avcodec-qsvdec-do-not-set-pkt_dts-from-a-later-packet.patch
-based_on: n8.1.2
+based_on: n9.1
 status: local
 upstream:
   issue: null

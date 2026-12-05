@@ -1,9 +1,9 @@
 {
   "ffmpeg": {
-    "version": "8.1.2",
-    "tag": "n8.1.2",
-    "commit": "38b88335f99e76ed89ff3c93f877fdefce736c13",
-    "tarball_sha256": "b4925bd4411e654ad3884bc8da1860b0d860bd64a95a17220de48cfcd5f0a859"
+    "version": "9.1",
+    "tag": "n9.1",
+    "commit": "74e4393595cf2b5857f0da925c4e0dd74ea306e5",
+    "tarball_sha256": "1ba978f21a9cdf3506a98afb6b410f62c42a7225b08952ff437204156dfe7bef"
   },
-  "revision": 12
+  "revision": 1
 }

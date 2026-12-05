@@ -1,6 +1,6 @@
 id: avfilter-requested-hw-frame-size
 patch: 0001-avfilter-video-honor-requested-size-for-hw-frames.patch
-based_on: n8.1.2
+based_on: n9.1
 status: local
 upstream:
   issue: https://trac.ffmpeg.org/ticket/11674   # "Cuda outputs green line and
@@ -60,6 +60,11 @@ notes:
   - "On a rebase to 9.x this patch will not apply: video.c was refactored to
      ff_frame_pool_video_reinit(). The replacement only needs the hardware half -
      clamp the frame to w/h after av_hwframe_get_buffer()."
+  - >-
+    REBASED onto n9.1: only the hardware half is carried. n9.1's
+    ff_frame_pool_video_reinit() (a0510f7f72) restamps the requested size on
+    pool frames, so the patch now only clamps av_hwframe_get_buffer()'s frame
+    to the requested w/h.
 last_verified:
   version: n8.1.2, n9.0, master N-124254-g397c7c7524, master N-126905-gb87602a63a
   date: 2026-09-27

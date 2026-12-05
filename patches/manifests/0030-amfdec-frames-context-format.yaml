@@ -1,6 +1,6 @@
 id: amfdec-frames-context-format
 patch: 0030-avcodec-amfdec-re-create-the-frames-context-for-the-decoded-format.patch
-based_on: n8.1.2
+based_on: n9.1
 status: local
 upstream:
   issue: null
@@ -41,6 +41,10 @@ notes:
   - "Found with 0029: once the duplicate HDR side data no longer fails filter
      negotiation, ErsatzTV next's 10-bit AV1 HDR fixtures failed here. Raw
      OBUs (no container metadata) fail the same way without 0029."
+  - >-
+    n9.1: bccaf86a89 re-creates the frames context only after an
+    AMF_RESOLUTION_CHANGED drain, so the init-time NV12 vs P010 mismatch
+    remains. The helper now calls upstream's amf_reinit_frames_context().
 last_verified:
   version: n8.1.2
   date: 2026-10-29

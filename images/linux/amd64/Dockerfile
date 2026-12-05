@@ -50,7 +50,6 @@ RUN : "${FFMPEG_EXTRA_VERSION:?build arg required}" && \
     --enable-libopenjpeg \
     --enable-libopus \
     --enable-libplacebo \
-    --enable-libshaderc \
     --enable-libsrt \
     --enable-libtheora \
     --enable-libv4l2 \

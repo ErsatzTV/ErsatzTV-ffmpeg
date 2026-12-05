@@ -1,6 +1,6 @@
 id: qsvdec-corrupted-leading
 patch: 0025-avcodec-qsvdec-drop-corrupted-leading-frames.patch
-based_on: n8.1.2
+based_on: n9.1
 status: local
 upstream:
   issue: null

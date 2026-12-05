@@ -1,6 +1,6 @@
 id: qsvdec-reinit-fixed-pool
 patch: 0013-lavc-qsvdec-keep-a-fixed-frame-pool-across-a-parameter-change.patch
-based_on: n8.1.2
+based_on: n9.1
 status: local
 upstream:
   issue: null

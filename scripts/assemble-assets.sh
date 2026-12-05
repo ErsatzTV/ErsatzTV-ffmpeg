@@ -16,7 +16,7 @@ version=$(var FFMPEG_VERSION) extra=$(var FFMPEG_EXTRA_VERSION)
 mkdir -p "$out"
 for t in linux64 linuxarm64 win64 macos64 macosarm64; do
     ext=tar.xz; [ "$t" = win64 ] && ext=zip
-    f="$dist/ffmpeg-n$version-$extra-$t-gpl-8.1.$ext"
+    f="$dist/ffmpeg-n$version-$extra-$t-gpl-9.1.$ext"
     [ -f "$f" ] || { echo "::error::missing $f" >&2; ls "$dist" >&2; exit 1; }
     cp "$f" "$out/"
 done

@@ -1,6 +1,8 @@
+diff --git a/fftools/ffmpeg_sched.c b/fftools/ffmpeg_sched.c
+index e9b57ed62b..184c472979 100644
 --- a/fftools/ffmpeg_sched.c
 +++ b/fftools/ffmpeg_sched.c
-@@ -104,6 +104,10 @@
+@@ -104,6 +104,10 @@ typedef struct SchSyncQueue {
  
      unsigned           *enc_idx;
      unsigned         nb_enc_idx;
@@ -11,7 +13,7 @@
  } SchSyncQueue;
  
  typedef struct SchEnc {
-@@ -117,6 +121,7 @@
+@@ -117,6 +121,7 @@ typedef struct SchEnc {
      // [0] - index of the sync queue in Scheduler.sq_enc,
      // [1] - index of this encoder in the sq
      int                 sq_idx[2];
@@ -19,7 +21,7 @@
  
      /* Opening encoders is somewhat nontrivial due to their interaction with
       * sync queues, which are (among other things) responsible for maintaining
-@@ -896,6 +901,8 @@
+@@ -916,6 +921,8 @@ int sch_add_sq_enc(Scheduler *sch, uint64_t buf_size_us, void *logctx)
      if (!sq->frame)
          return AVERROR(ENOMEM);
  
@@ -28,7 +30,7 @@
      ret = pthread_mutex_init(&sq->lock, NULL);
      if (ret)
          return AVERROR(ret);
-@@ -925,8 +932,9 @@
+@@ -945,8 +952,9 @@ int sch_sq_add_enc(Scheduler *sch, unsigned sq_idx, unsigned enc_idx,
      if (ret < 0)
          return ret;
  
@@ -40,7 +42,7 @@
  
      if (max_frames != INT64_MAX)
          sq_limit_frames(sq->sq, enc->sq_idx[1], max_frames);
-@@ -1389,6 +1397,24 @@
+@@ -1419,6 +1427,24 @@ static void choke_demux(const Scheduler *sch, int demux_id, int choked)
      }
  }
  
@@ -65,7 +67,7 @@
  static void schedule_update_locked(Scheduler *sch)
  {
      int64_t dts;
-@@ -1422,6 +1448,8 @@
+@@ -1457,6 +1483,8 @@ static void schedule_update_locked(Scheduler *sch)
              // and not too far ahead of the trailing stream
              if (ms->source_finished)
                  continue;
@@ -74,7 +76,7 @@
              if (dts == AV_NOPTS_VALUE && ms->last_dts != AV_NOPTS_VALUE)
                  continue;
              if (dts != AV_NOPTS_VALUE && ms->last_dts - dts >= SCHEDULE_TOLERANCE)
-@@ -1433,6 +1461,21 @@
+@@ -1468,6 +1496,22 @@ static void schedule_update_locked(Scheduler *sch)
          }
      }
  
@@ -89,14 +91,15 @@
 +            continue;
 +
 +        unchoke_for_stream(sch, (SchedulerNode){ .type = SCH_NODE_TYPE_ENC,
-+                                                 .idx  = sq->head_enc });
++                                                 .idx  = sq->head_enc },
++                           UNCHOKE_ALL);
 +        have_unchoked = 1;
 +    }
 +
      // also unchoke any sources feeding into closed filter graph inputs, so
      // that they can observe the downstream EOF
      for (unsigned i = 0; i < sch->nb_filters; i++) {
-@@ -1902,6 +1945,20 @@
+@@ -1944,6 +1988,20 @@ static int send_to_enc_sq(Scheduler *sch, SchEnc *enc, AVFrame *frame)
          }
      }
  
@@ -117,9 +120,11 @@
  finish:
      pthread_mutex_unlock(&sq->lock);
  
+diff --git a/fftools/sync_queue.c b/fftools/sync_queue.c
+index 62e9e093aa..86d9138fa9 100644
 --- a/fftools/sync_queue.c
 +++ b/fftools/sync_queue.c
-@@ -595,6 +595,25 @@
+@@ -605,6 +605,25 @@ int sq_receive(SyncQueue *sq, int stream_idx, SyncQueueFrame frame)
      return ret;
  }
  
@@ -145,9 +150,11 @@
  int sq_add_stream(SyncQueue *sq, int limiting)
  {
      SyncQueueStream *tmp, *st;
+diff --git a/fftools/sync_queue.h b/fftools/sync_queue.h
+index dc5acfd499..30b25a0ebe 100644
 --- a/fftools/sync_queue.h
 +++ b/fftools/sync_queue.h
-@@ -115,4 +115,12 @@
+@@ -115,4 +115,12 @@ int sq_send(SyncQueue *sq, unsigned int stream_idx, SyncQueueFrame frame);
   */
  int sq_receive(SyncQueue *sq, int stream_idx, SyncQueueFrame frame);
  

@@ -1,6 +1,6 @@
 id: videotoolbox-retry-without-requiring-hardware
 patch: 0020-avcodec-videotoolbox-retry-without-requiring-hardware.patch
-based_on: n8.1.2
+based_on: n9.1
 status: local
 upstream:
   issue: null
@@ -41,6 +41,10 @@ notes:
      still return ENOSYS and fall back to FFmpeg's software decoder as before.
      The same error from hardware contention (too many sessions) now also
      falls back to the VideoToolbox software decoder instead of failing."
+  - >-
+    n9.1: 239c679c54 added ProRes and ProRes RAW to the codecs that only
+    enable hardware decode, so require_hw now starts false for HEVC, ProRes
+    and ProRes RAW.
 last_verified:
   version: n8.1.2
   date: 2026-10-22

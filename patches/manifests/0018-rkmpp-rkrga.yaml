@@ -1,6 +1,6 @@
 id: rkmpp-rkrga
 patch: 0018-lavc-lavu-lavfi-lsws-add-rkmpp-rkrga-hardware-pipeline.patch
-based_on: n8.1.2
+based_on: n9.1
 status: carried
 upstream:
   # Rockchip's MPP/RGA pipeline is maintained out of tree and is not headed
@@ -55,6 +55,17 @@ notes:
     Refresh: on each jellyfin-ffmpeg release, diff its 0042 against this patch
     and the rk files (libavcodec/rkmpp*, libavutil/hwcontext_rkmpp*,
     libavfilter/*rkrga*). Re-pin the libraries when jellyfin's builder does.
+  - >-
+    n9.1 rebase: the mpeg4_rkmpp configure lines follow mpeg4_mmal (9.x
+    removed OMX); avcodec_suggest, avutil_suggest and libavcodec/Makefile are
+    context changes; pixfmt.h drops the old AV_PIX_FMT_NV20 define, which now
+    sits after n9.1's XYZP12 one; the imgutils, pixdesc and filter-drawutils
+    FATE refs were regenerated (NV15/NV20 now follow XYZP12BE; 9.x's pixdesc
+    and drawutils tests list every format). FATE on n9.1: no new failures. Also takes jellyfin 1ec3bfdf (synced from
+    ffmpeg-rockchip): rkmpp_map_frame() frees its mapping on the non-linear
+    modifier error, and the download path fills an unset dst->format with the
+    frames' sw_format. jellyfin also re-pinned jellyfin-mpp-next to 848b885f
+    (6ae1f2f7); the library pin here is unchanged.
 last_verified:
   version: n8.1.2
   date: null                  # set when the Orange Pi gate passes

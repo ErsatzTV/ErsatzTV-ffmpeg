@@ -15,10 +15,10 @@ decoder and still returns CVPixelBuffers, so callers keep getting
 videotoolbox_vld frames.
 
 diff --git a/libavcodec/videotoolbox.c b/libavcodec/videotoolbox.c
-index 2cd22cb..0576b9c 100644
+index 8df8a3214c..007a52c736 100644
 --- a/libavcodec/videotoolbox.c
 +++ b/libavcodec/videotoolbox.c
-@@ -832,7 +832,8 @@ static CFDictionaryRef videotoolbox_buffer_attributes_create(int width,
+@@ -834,7 +834,8 @@ static CFDictionaryRef videotoolbox_buffer_attributes_create(int width,
  }
  
  static CFDictionaryRef videotoolbox_decoder_config_create(CMVideoCodecType codec_type,
@@ -28,11 +28,14 @@ index 2cd22cb..0576b9c 100644
  {
      CFMutableDictionaryRef avc_info;
      CFDataRef data = NULL;
-@@ -843,9 +844,9 @@ static CFDictionaryRef videotoolbox_decoder_config_create(CMVideoCodecType codec
+@@ -845,12 +846,9 @@ static CFDictionaryRef videotoolbox_decoder_config_create(CMVideoCodecType codec
                                                                     &kCFTypeDictionaryValueCallBacks);
  
      CFDictionarySetValue(config_info,
--                         codec_type == kCMVideoCodecType_HEVC ?
+-                        avctx->codec_id == AV_CODEC_ID_HEVC
+-                        || avctx->codec_id == AV_CODEC_ID_PRORES
+-                        || avctx->codec_id == AV_CODEC_ID_PRORES_RAW
+-                            ?
 -                            kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder :
 -                            kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideoDecoder,
 +                         require_hw ?
@@ -41,7 +44,7 @@ index 2cd22cb..0576b9c 100644
                           kCFBooleanTrue);
  
      avc_info = CFDictionaryCreateMutable(kCFAllocatorDefault,
-@@ -906,6 +907,7 @@ static int videotoolbox_start(AVCodecContext *avctx)
+@@ -911,6 +909,7 @@ static int videotoolbox_start(AVCodecContext *avctx)
      VTDecompressionOutputCallbackRecord decoder_cb;
      CFDictionaryRef decoder_spec;
      CFDictionaryRef buf_attr;
@@ -49,12 +52,14 @@ index 2cd22cb..0576b9c 100644
  
      if (!videotoolbox) {
          av_log(avctx, AV_LOG_ERROR, "hwaccel context is not set\n");
-@@ -970,7 +972,11 @@ static int videotoolbox_start(AVCodecContext *avctx)
+@@ -978,7 +977,13 @@ static int videotoolbox_start(AVCodecContext *avctx)
      }
  #endif
  
 -    decoder_spec = videotoolbox_decoder_config_create(videotoolbox->cm_codec_type, avctx);
-+    require_hw = videotoolbox->cm_codec_type != kCMVideoCodecType_HEVC;
++    require_hw = avctx->codec_id != AV_CODEC_ID_HEVC &&
++                 avctx->codec_id != AV_CODEC_ID_PRORES &&
++                 avctx->codec_id != AV_CODEC_ID_PRORES_RAW;
 +
 +retry:
 +    decoder_spec = videotoolbox_decoder_config_create(videotoolbox->cm_codec_type, avctx,
@@ -62,7 +67,7 @@ index 2cd22cb..0576b9c 100644
  
      if (!decoder_spec) {
          av_log(avctx, AV_LOG_ERROR, "decoder specification creation failed\n");
-@@ -1008,6 +1014,19 @@ static int videotoolbox_start(AVCodecContext *avctx)
+@@ -1016,6 +1021,19 @@ static int videotoolbox_start(AVCodecContext *avctx)
      if (buf_attr)
          CFRelease(buf_attr);
  

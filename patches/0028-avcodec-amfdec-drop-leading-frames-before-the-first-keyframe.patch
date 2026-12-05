@@ -22,9 +22,10 @@ before its first keyframe would otherwise lose the frames just before it and
 keep the ones before those.
 
 diff --git a/libavcodec/Makefile b/libavcodec/Makefile
+index 80821c5b8d..ed42259e84 100644
 --- a/libavcodec/Makefile
 +++ b/libavcodec/Makefile
-@@ -78,7 +78,7 @@
+@@ -80,7 +80,7 @@ include $(SRC_PATH)/libavcodec/vulkan/Makefile
  OBJS-$(CONFIG_AANDCTTABLES)            += aandcttab.o
  OBJS-$(CONFIG_AC3DSP)                  += ac3dsp.o ac3.o ac3tab.o
  OBJS-$(CONFIG_ADTS_HEADER)             += adts_header.o mpeg4audio_sample_rates.o
@@ -34,10 +35,11 @@ diff --git a/libavcodec/Makefile b/libavcodec/Makefile
  OBJS-$(CONFIG_ATSC_A53)                += atsc_a53.o
  OBJS-$(CONFIG_AUDIODSP)                += audiodsp.o
 diff --git a/libavcodec/amfdec.c b/libavcodec/amfdec.c
+index 2d9bc6c54f..6dba595cc3 100644
 --- a/libavcodec/amfdec.c
 +++ b/libavcodec/amfdec.c
-@@ -25,6 +25,12 @@
- #include "libavutil/mem.h"
+@@ -24,6 +24,12 @@
+ #include "hwconfig.h"
  #include "libavutil/time.h"
  #include "decode.h"
 +#include "h264.h"
@@ -47,36 +49,36 @@ diff --git a/libavcodec/amfdec.c b/libavcodec/amfdec.c
 +#include "startcode.h"
 +#include "sei.h"
  #include "decode_bsf.h"
- #include "libavutil/mastering_display_metadata.h"
-
-@@ -88,6 +94,9 @@
-
+ 
+ #if CONFIG_D3D11VA
+@@ -86,6 +92,9 @@ static int amf_init_decoder(AVCodecContext *avctx)
+ 
      ctx->drain = 0;
      ctx->resolution_changed = 0;
 +    ctx->first_key_pts = AV_NOPTS_VALUE;
 +    ctx->closed_gop = -1;
 +    ctx->recovered = 0;
-
+ 
      switch (avctx->codec->id) {
          case AV_CODEC_ID_H264:
-@@ -260,6 +269,7 @@
-
+@@ -231,6 +240,7 @@ static int amf_decode_close(AVCodecContext *avctx)
+ 
      av_buffer_unref(&ctx->device_ctx_ref);
      av_packet_free(&ctx->in_pkt);
 +    ff_h2645_packet_uninit(&ctx->leading_pkt);
-
+ 
      return 0;
  }
-@@ -510,6 +520,7 @@
+@@ -609,6 +619,7 @@ static AMF_RESULT amf_receive_frame(AVCodecContext *avctx, AVFrame *frame)
      AMFSurface          *surface = NULL;
      AMFData             *data_out = NULL;
-
+ 
 +retry:
      ret = ctx->decoder->pVtbl->QueryOutput(ctx->decoder, &data_out);
      if (ret != AMF_OK && ret != AMF_REPEAT) {
          return ret;
-@@ -527,6 +538,27 @@
-
+@@ -626,6 +637,27 @@ static AMF_RESULT amf_receive_frame(AVCodecContext *avctx, AVFrame *frame)
+ 
      ret = amf_amfsurface_to_avframe(avctx, surface, frame);
      AMF_GOTO_FAIL_IF_FALSE(avctx, ret >= 0, AMF_FAIL, "Failed to convert AMFSurface to AVFrame = %d\n", ret);
 +
@@ -102,11 +104,11 @@ diff --git a/libavcodec/amfdec.c b/libavcodec/amfdec.c
 +    }
      return AMF_OK;
  fail:
-
-@@ -537,8 +569,112 @@
+ 
+@@ -636,8 +668,112 @@ fail:
      return ret;
  }
-
+ 
 +/* A conservative startup classifier. Unknown headers are never grounds for
 + * discarding a picture. H.264 accepts an immediate recovery point, or a
 + * key-flagged reference I-picture when no recovery SEI is present. An explicit
@@ -214,9 +216,9 @@ diff --git a/libavcodec/amfdec.c b/libavcodec/amfdec.c
  {
 +    AMFDecoderContext *ctx = avctx->priv_data;
      AMF_RESULT          res;
-
+ 
      AMF_RETURN_IF_FALSE(avctx, buffer != NULL, AMF_INVALID_ARG, "update_buffer_properties() - buffer not passed in");
-@@ -548,6 +684,17 @@
+@@ -647,6 +783,17 @@ static AMF_RESULT amf_update_buffer_properties(AVCodecContext *avctx, AMFBuffer*
      AMF_ASSIGN_PROPERTY_INT64(res, buffer, L"FFMPEG:dts", pkt->dts);
      if (res != AMF_OK)
          av_log(avctx, AV_LOG_VERBOSE, "Failed to assign dts value.");
@@ -233,8 +235,8 @@ diff --git a/libavcodec/amfdec.c b/libavcodec/amfdec.c
 +    }
      return AMF_OK;
  }
-
-@@ -686,6 +833,9 @@
+ 
+@@ -806,6 +953,9 @@ static void amf_decode_flush(AVCodecContext *avctx)
  {
      AMFDecoderContext *ctx = avctx->priv_data;
      ctx->decoder->pVtbl->Flush(ctx->decoder);
@@ -242,27 +244,28 @@ diff --git a/libavcodec/amfdec.c b/libavcodec/amfdec.c
 +    ctx->closed_gop = -1;
 +    ctx->recovered = 0;
  }
-
+ 
  #define OFFSET(x) offsetof(AMFDecoderContext, x)
 diff --git a/libavcodec/amfdec.h b/libavcodec/amfdec.h
+index fd5e00f9db..fc6ceb1e45 100644
 --- a/libavcodec/amfdec.h
 +++ b/libavcodec/amfdec.h
 @@ -28,6 +28,7 @@
  #include <AMF/components/VideoDecoderUVD.h>
-
+ 
  #include "avcodec.h"
 +#include "h2645_parse.h"
  #include "libavformat/avformat.h"
  #include "libavutil/fifo.h"
  #include "libavutil/frame.h"
-@@ -55,6 +56,10 @@
-     int                 drain;
+@@ -56,6 +57,10 @@ typedef struct AMFDecoderContext {
      int                 resolution_changed;
      int                 copy_output;
+     int                 dimensions_initialized;
 +    int64_t             first_key_pts;
 +    int                 recovered;
 +    int                 closed_gop;
 +    H2645Packet         leading_pkt;
      AVPacket*           in_pkt;
      enum AMF_SURFACE_FORMAT output_format;
-
+ 

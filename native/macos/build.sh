@@ -91,7 +91,7 @@ for lib in x264 x265 dav1d 'vpx|vp8|vp9' 'aom|av1'; do
     echo "build: $lib has $count $simd functions"
 done
 
-name="ffmpeg-n$(var FFMPEG_VERSION)-$(var FFMPEG_EXTRA_VERSION)-$target-gpl-8.1"
+name="ffmpeg-n$(var FFMPEG_VERSION)-$(var FFMPEG_EXTRA_VERSION)-$target-gpl-9.1"
 stage="$work/package"
 rm -rf "$stage"
 mkdir -p "$stage/$name/bin" "$root/native/macos/artifacts"

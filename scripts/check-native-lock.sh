@@ -18,10 +18,10 @@ fail() {
 }
 
 jq -e '
-    .variant == "gpl 8.1"
+    .variant == "gpl 9.1"
     and (.fork_commit | test("^[0-9a-f]{40}$"))
     and (.images | keys == ["linux64", "linuxarm64", "win64"])
-    and (.images | to_entries | all(.value == "ghcr.io/ersatztv/ffmpeg-builds/\(.key)-gpl-8.1@\(.value | split("@")[1])"
+    and (.images | to_entries | all(.value == "ghcr.io/ersatztv/ffmpeg-builds/\(.key)-gpl-9.1@\(.value | split("@")[1])"
         and (.value | test("@sha256:[0-9a-f]{64}$"))))
 ' "$lock" >/dev/null || fail "malformed $lock"
 

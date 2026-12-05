@@ -1,6 +1,6 @@
 id: qsvdec-vc1-start-codes
 patch: 0026-avcodec-qsvdec-add-vc1-start-codes.patch
-based_on: n8.1.2
+based_on: n9.1
 status: local
 upstream:
   issue: null
