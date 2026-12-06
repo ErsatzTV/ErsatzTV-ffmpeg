@@ -24,7 +24,7 @@ ENV AOM=v3.14.1 \
     LIBDOVI=2.3.2 \
     LIBDRM=2.4.134 \
     LIBGL=1.7.0 \
-    LIBPLACEBO=7.360.1 \
+    LIBPLACEBO=7.387.0 \
     LIBSRT=1.5.5 \
     LIBVA=2.23.0 \
     LIBVDPAU=1.5 \
@@ -36,10 +36,10 @@ ENV AOM=v3.14.1 \
     OPENJPEG=2.5.4 \
     OPUS=1.6 \
     SHADERC=v2026.2 \
-    THEORA=1.1.1 \
+    THEORA=1.2.0 \
     VORBIS=1.3.7 \
     VPX=1.16.0 \
-    VULKANSDK=vulkan-sdk-1.4.350.1 \
+    VULKANSDK=vulkan-sdk-1.4.363.0 \
     X265=4.2 \
     XVID=1.3.7 \
     ZIMG=3.0.6
@@ -541,20 +541,11 @@ RUN cd /tmp/opus && \
 # theora
 RUN mkdir -p /tmp/theora && \
     curl -Lf \
-    http://downloads.xiph.org/releases/theora/libtheora-${THEORA}.tar.gz | \
-    tar -zx --strip-components=1 -C /tmp/theora
+    https://downloads.xiph.org/releases/theora/libtheora-${THEORA}.tar.xz | \
+    tar -Jx --strip-components=1 -C /tmp/theora
 RUN cd /tmp/theora && \
-    cp \
-    /usr/share/automake-1.16/config.guess \
-    config.guess && \
-    cp \
-    /usr/share/automake-1.16/config.sub \
-    config.sub && \
-    curl -fL \
-    'https://gitlab.xiph.org/xiph/theora/-/commit/7288b539c52e99168488dc3a343845c9365617c8.diff' \
-    > png.patch && \
-    patch ./examples/png2theora.c < png.patch && \
     ./configure \
+    --disable-examples \
     --disable-static \
     --enable-shared && \
     make && \
