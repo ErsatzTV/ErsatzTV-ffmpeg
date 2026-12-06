@@ -1,10 +1,10 @@
 {
   "amd64": {
-    "recipe": "sha256:7cda5b5b7834ed20c857d7ad5fb4db7d39d0163324eda776be6da4cfc0a519d5",
-    "image": "ghcr.io/ersatztv/ersatztv-ffmpeg-deps@sha256:3618a3e3364dc239fa6e761cf7c390e4813c7f6e0918e3962700ba9010723ffe"
+    "recipe": "sha256:8576885099192283cf0459d9cbd3d3a135c0c6bc1f626dc96e2b5a8116a02b8d",
+    "image": "ghcr.io/ersatztv/ersatztv-ffmpeg-deps@sha256:e7623d18beb51c0b69edc7e18463fa6753dfe76c33a38e401cb65a6776a8e5e1"
   },
   "arm64": {
-    "recipe": "sha256:1d07c8ffeecafdaf66f852f5d883ce85228985d8389b3467fc88682d4271509d",
-    "image": "ghcr.io/ersatztv/ersatztv-ffmpeg-deps@sha256:e3fd24a24442fe5c3f8334cf2550110534c8eb11a0195aee5c827d5d9139c283"
+    "recipe": "sha256:6be7304cd722715430195783b38dab91a9f4e2d56b75353db42f4601e067c16d",
+    "image": "ghcr.io/ersatztv/ersatztv-ffmpeg-deps@sha256:11adcb6f71741d886c86fe02c44768cb010dfa0a35e407f75e56164cc4903937"
   }
 }
