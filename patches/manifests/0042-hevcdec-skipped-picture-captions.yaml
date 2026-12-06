@@ -1,0 +1,64 @@
+id: hevcdec-skipped-picture-captions
+patch: 0042-avcodec-hevcdec-drop-captions-of-skipped-pictures.patch
+based_on: n9.1
+status: local
+upstream:
+  issue: null
+  # Not reported yet. hevcdec.c in origin/master (35b441bec3, 2026-12-06)
+  # still clears its SEI only on init, flush and close.
+  commits: []
+dependencies: []              # no other patch touches hevcdec.c or h2645_sei.c
+platforms:
+  - all                       # decoder bug, also under the VAAPI, CUDA, Vulkan and VideoToolbox hwaccels; h264_vaapi is where it is fatal
+reproducer: tests/hevcdec-skipped-picture-captions.sh
+samples:
+  - samples/hevc-640x480-a53cc-midgop.ts   # samples/make-hevc-a53cc-midgop.sh
+failure_without_patch:
+  - "[h264_vaapi] Access unit too large: 8192 < 29032."
+  - "[h264_vaapi] Failed to write extra header 0: -28."
+  - "[h264_vaapi] Encode failed: No space left on device."
+  - "reproducer decode case: a frame carries 1740 bytes of captions (limit 93)"
+  - "reproducer seek case: a frame carries 780 bytes of captions (limit 93)"
+success_with_patch:
+  - "every decoded frame carries its own 60 bytes of captions, with and without -ss"
+  - "h264_vaapi encodes the sample after -ss and the output keeps captions on every frame"
+notes:
+  - "MECHANISM: ff_parse_a53_cc() appends each picture's caption SEI to
+     sei.common.itut_t35.a53_cc, and only hevc_frame_start() (through
+     ff_h2645_sei_to_frame) moves it onto a frame. hevcdec resets its SEI
+     only on init, flush and close, so the captions of RASL pictures skipped
+     after a CRA with NoRaslOutputFlag, of pictures dropped by -skip_frame and
+     of pictures whose slices fail before the frame starts (no PPS yet after
+     a cut or seek) stay buffered and land on the next frame that is decoded."
+  - "h264dec has no such pile-up: decode_nal_units() calls
+     ff_h264_sei_uninit() at the start of every packet. The patch does the
+     same for the captions only; mastering display and content light level
+     must persist across the coded video sequence, and suffix SEI carry no
+     captions in hevcdec."
+  - "Frame threading: hevc_update_thread_context() copies a53_cc from the
+     previous thread. That thread has exported its captions by then, unless
+     its picture was skipped, and the reset at the start of the packet drops
+     those too."
+  - "Found 2026-12-06 while testing jellyfin-ffmpeg 0105 (h264_qsv caption SEI
+     size): open-GOP HEVC cut mid-stream put 480 bytes on one frame, and
+     -ss 0.5 put 3420 bytes on the first frame and made h264_vaapi fail.
+     The MPEG-2 counterpart is 0023."
+last_verified:
+  version: n9.1
+  date: 2026-12-06
+  builds:
+    without_patch: n9.1-etv.dev.ea11bed4       # linux64 develop build, the series without 0042; and stock n9.1 from the FATE sweep
+    with_patch: fate-sweep patched tree        # n9.1 + 0001-0042, plain configure + --enable-vaapi
+  how: >-
+    tests/hevcdec-skipped-picture-captions.sh: stock n9.1 fails all three
+    cases on Intel Arc A380 (iHD; "Access unit too large: 8192 < 15088"),
+    the develop build fails all three on an RX 9060 XT (radeonsi), and the
+    patched build passes all three on the A380. hevcdec without the patch
+    piles up captions the same way with frame threads, with -threads 1 and
+    under -hwaccel vaapi, with and without -ss. A 20 s re-encode of an ATSC
+    1.0 recording to open-GOP libx265 (real CEA-708 captions), cut mid-stream:
+    2340 bytes on one frame unpatched (840 after -ss 5), 60 patched, with
+    the same frame counts. FATE sweep with FATE_CONFIGURE_EXTRA=--enable-vaapi:
+    6025 tests, no new failures. CUDA, Vulkan, VideoToolbox, QSV and the
+    Windows and macOS builds were not tested with the patch.
+remove_when: "Upstream hevcdec drops the captions of pictures it does not decode"
