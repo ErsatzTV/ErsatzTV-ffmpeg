@@ -1,0 +1,37 @@
+hevcdec parses a picture's A53 captions into sei.common.itut_t35.a53_cc
+before its slices, and only hevc_frame_start() hands the buffer to a frame.
+ff_parse_a53_cc() appends to the buffer, so the captions of every picture
+that never starts a frame stay there and the next decoded frame gets all of
+them. Those are the RASL pictures after a CRA that starts a coded video
+sequence, pictures dropped by -skip_frame, and pictures whose slices fail
+before the frame starts, like those before the first parameter sets.
+
+A stream that starts mid-GOP, like a tuned-in broadcast or a seek, puts the
+captions of every picture before its first decodable CRA on that frame,
+often hundreds of cc triplets. The encoders write cc_count in 5 bits, so the
+SEI is malformed, and h264_vaapi fails outright when it no longer fits the
+packed header:
+
+  [h264_vaapi] Access unit too large: 8192 < 29032.
+  [h264_vaapi] Failed to write extra header 0: -28.
+
+h264_qsv writes the SEI payload size in one byte, so it writes a SEI that
+decoders cannot parse.
+
+Drop the pending captions at the start of every packet, as h264dec does with
+all of its SEI. An HEVC packet is one access unit, and captions come only in
+prefix SEI, which precede the slices of their own picture.
+
+diff --git a/libavcodec/hevc/hevcdec.c b/libavcodec/hevc/hevcdec.c
+--- a/libavcodec/hevc/hevcdec.c
++++ b/libavcodec/hevc/hevcdec.c
+@@ -3947,6 +3947,9 @@
+     if (s->last_eos)
+         decode_reset_recovery_point(s);
+ 
++    /* a skipped picture never exports its captions; keep them off the next one */
++    av_buffer_unref(&s->sei.common.itut_t35.a53_cc);
++
+     for (int i = 0; i < FF_ARRAY_ELEMS(s->layers); i++) {
+         HEVCLayerContext *l = &s->layers[i];
+         l->cur_frame = NULL;
