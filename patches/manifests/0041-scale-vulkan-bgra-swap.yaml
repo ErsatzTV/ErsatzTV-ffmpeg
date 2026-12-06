@@ -12,18 +12,31 @@ dependencies:
 platforms:
   - linux-vulkan
   - windows-vulkan
-reproducer: null
+reproducer: tests/scale-vulkan-bgra-swap.sh
 samples: []
 failure_without_patch:
   - "bgra/bgr0 -> YUV through scale_vulkan swaps red and blue"
+  - "reproducer: bgra and bgr0 -> nv12 at 640x480 against swscale: luma
+     20.5 dB, chroma 7.4/8.5 dB; the rgba control matches"
 success_with_patch:
   - "the shader swaps the matrix columns for BGRA and BGR0"
+  - "reproducer: bgra and bgr0 match swscale like rgba"
 notes:
   - "Straight backport. next feeds scale_vulkan rgba from libplacebo, so this
      is only defensive for ErsatzTV; taken because it fixes the shader path
      0040 sends rgb -> nv12 back to."
+  - "A 9.x regression too: 8.1.2-12 passes the reproducer (bgra and bgr0
+     match swscale like rgba). The upstream commit that broke it was not
+     identified."
 last_verified:
   version: n9.1
-  date: null
-  how: pending
+  date: 2026-12-05
+  builds:
+    without_patch: n9.1                        # Arch Linux ffmpeg 2:9.1-2; no other ETV patch changes scale_vulkan
+    with_patch: n9.1-etv.dev.a4b781f9          # CI run 47572006321 (PR #113), linux64
+  how: >-
+    tests/scale-vulkan-bgra-swap.sh on Arch Linux, RX 9060 XT (RADV, Mesa
+    26.3.1), Arc A380 (ANV 26.3.1) and llvmpipe: unpatched fails (same
+    PSNR on all), patched passes. The reproducer
+    scales both dimensions, so it takes the shader path without 0040 too.
 remove_when: "The build moves to an FFmpeg release that contains 9ea1b5dd21"
