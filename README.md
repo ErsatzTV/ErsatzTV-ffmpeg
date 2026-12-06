@@ -11,13 +11,13 @@ The docker images are modified versions of the images from [jrottenberg/ffmpeg](
 
 ## Versions
 
-A release tag has two parts: `<FFmpeg version>-<revision>`. For example, `8.1.2-1` is FFmpeg 8.1.2 with ErsatzTV revision 1.
+A release tag has two parts: `<FFmpeg version>-<revision>`. For example, `9.1-1` is FFmpeg 9.1 with ErsatzTV revision 1. The FFmpeg version is written as FFmpeg writes it: `9.1` for the first release of a series, `8.1.2` for a point release.
 
-- A new build of the same FFmpeg version gets the next revision: `8.1.2-1`, then `8.1.2-2`.
-- A new FFmpeg version starts again at revision 1: `8.1.3-1`.
-- `ffmpeg -version` shows the revision as `etv.<revision>`. The native builds show `n8.1.2-etv.1`. The docker image shows `8.1.2-etv.1`.
+- A new build of the same FFmpeg version gets the next revision: `9.1-1`, then `9.1-2`.
+- A new FFmpeg version starts again at revision 1: `9.1.1-1`.
+- `ffmpeg -version` shows the revision as `etv.<revision>`. The native builds show `n9.1-etv.1`. The docker image shows `9.1-etv.1`.
 
-This scheme is not SemVer. SemVer reads `-1` as a prerelease. Compare the four numbers (major, minor, patch, revision) as integers. For example, `8.1.2-10` is newer than `8.1.2-9`.
+This scheme is not SemVer. SemVer reads `-1` as a prerelease. Compare the four numbers (major, minor, patch, revision) as integers, and read a missing patch number as 0. For example, `9.1-10` is newer than `9.1-9`, and `8.1.2-12` < `9.1-1` < `9.1.1-1`.
 
 ## Releases do not change
 
@@ -30,7 +30,7 @@ A new release is a GitHub prerelease first. A maintainer then promotes it. Promo
 
 Promotion does not change the files or the image.
 
-The GitHub releases `8.1.2` and `7.1.1` are older than this scheme. They stay available, but they do not get updates. The `7.1.1` docker tag also does not get updates. The `8.1.2` docker tag is a floating tag.
+The GitHub releases `8.1.2` and `7.1.1` are older than this scheme. They stay available, but they do not get updates. The `7.1.1` docker tag also does not get updates. The `8.1.2` docker tag is a floating tag. It stays on the last promoted 8.1.2 revision.
 
 ## Docker
 
@@ -38,9 +38,9 @@ Image: `ghcr.io/ersatztv/ersatztv-ffmpeg`
 
 | Tag | Changes | Use |
 |---|---|---|
-| `8.1.2-N@sha256:<digest>` | Never | Recommended. Update it yourself. |
-| `8.1.2-N` | Never | Pinned to a revision. |
-| `8.1.2` | At each promotion | Always the newest promoted revision of 8.1.2. |
+| `9.1-N@sha256:<digest>` | Never | Recommended. Update it yourself. |
+| `9.1-N` | Never | Pinned to a revision. |
+| `9.1` | At each promotion of 9.1 | Always the newest promoted revision of 9.1. Each FFmpeg version has its own tag, for example `8.1.2`. |
 | `latest` | At each promotion | Always the newest promoted revision. |
 
 Use the digest pin if you must know which bytes you get. The Build section of the release notes shows the digest. ErsatzTV uses this type of pin.
@@ -50,7 +50,7 @@ A floating tag can change when you rebuild your image. The new revision can chan
 Example Dockerfile line:
 
 ```dockerfile
-FROM ghcr.io/ersatztv/ersatztv-ffmpeg:8.1.2-1@sha256:<index digest from the release notes>
+FROM ghcr.io/ersatztv/ersatztv-ffmpeg:9.1-1@sha256:<index digest from the release notes>
 ```
 
 The images use `ghcr.io/linuxserver/baseimage-ubuntu:noble` (Ubuntu 24.04). FFmpeg is in `/usr/local/bin`.
@@ -87,6 +87,8 @@ These baselines come from the upstream build recipe:
 
 - Linux: glibc 2.28 or newer, and Linux kernel 4.18 or newer.
 - Windows: Windows 10 22H2 or newer.
+
+NVIDIA encoding (`h264_nvenc`, `hevc_nvenc`, `av1_nvenc`) needs NVIDIA driver 530.41.03 or newer on Linux, or 531.61 or newer on Windows. This applies to the docker images too.
 
 The macOS builds are for macOS 15 or newer. The .NET version that ErsatzTV uses has the same baseline.
 
@@ -134,13 +136,13 @@ Default SemVer tools do not sort these tags correctly. For Renovate, use regex v
   "packageRules": [
     {
       "matchPackageNames": ["ghcr.io/ersatztv/ersatztv-ffmpeg"],
-      "versioning": "regex:^(?<major>\\d+)\\.(?<minor>\\d+)\\.(?<patch>\\d+)-(?<build>\\d+)$"
+      "versioning": "regex:^(?<major>\\d+)\\.(?<minor>\\d+)(?:\\.(?<patch>\\d+))?-(?<build>\\d+)$"
     }
   ]
 }
 ```
 
-Make sure that your tool sorts `8.1.2-10` after `8.1.2-9`.
+Make sure that your tool sorts `9.1-10` after `9.1-9`, and `9.1-1` after `8.1.2-12`.
 
 ## Build and release
 

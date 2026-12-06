@@ -63,7 +63,7 @@ The first build compiles the libraries in [`native/macos/deps.json`](../native/m
 The archive goes into `native/macos/artifacts/`. Local builds are not signed. To check an archive:
 
 ```sh
-sh scripts/check-native-package.sh native/macos/artifacts/<archive> macosarm64 8.1.2 etv.dev.<commit> pkg
+sh scripts/check-native-package.sh native/macos/artifacts/<archive> macosarm64 9.1 etv.dev.<commit> pkg
 ```
 
 ### Change a macOS library

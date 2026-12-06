@@ -9,27 +9,29 @@ These steps are for maintainers.
    For a new FFmpeg version, also publish the upstream tarball as the `upstream-<version>` release. The Docker builds download it from there when ffmpeg.org fails, and CI fails while it is missing. Check the checksum before you upload it:
 
    ```sh
-   v=8.1.2
+   v=9.1
    curl -LfO "https://ffmpeg.org/releases/ffmpeg-$v.tar.bz2"
    echo "$(jq -r .ffmpeg.tarball_sha256 release.json)  ffmpeg-$v.tar.bz2" | sha256sum -c -
    gh release create "upstream-$v" "ffmpeg-$v.tar.bz2" --target main --prerelease --latest=false \
      --title "FFmpeg $v source" --notes "Unmodified ffmpeg.org release tarball, used as a download fallback."
    ```
 
+   A change to the nv-codec-headers version changes the minimum NVIDIA driver. Update the expected driver in [`verify-ffmpeg.sh`](../scripts/verify-ffmpeg.sh), `NVENCAPI_MIN_DRIVER` in ErsatzTV Next and the README together. Otherwise CI fails.
+
 2. Add `release-notes/<tag>.md`. Write the changes that users can see.
 3. Merge to `main`. Make sure that CI passes. CI checks that `release-notes/<tag>.md` exists. A change to only the revision, the release notes or the docs does not build anything, because it does not change the builds. Then the builds of the previous `main` commit must have passed.
 4. Tag the `native/FFmpeg-Builds` submodule commit in the fork as `etv/<tag>`. The release workflow stops if this tag is missing or points to a different commit. A ruleset prevents changes to `etv/*` tags, so do this step immediately before the next step.
 
    ```sh
-   git -C native/FFmpeg-Builds tag -a etv/8.1.2-N -m "Submodule pin of ErsatzTV-ffmpeg 8.1.2-N"
-   git -C native/FFmpeg-Builds push origin etv/8.1.2-N
+   git -C native/FFmpeg-Builds tag -a etv/9.1-N -m "Submodule pin of ErsatzTV-ffmpeg 9.1-N"
+   git -C native/FFmpeg-Builds push origin etv/9.1-N
    ```
 
 5. Push the tag. The tag must agree with `release.json`. Do not tag a commit that has `[no ci]` in its message.
 
    ```sh
-   git tag 8.1.2-N
-   git push origin 8.1.2-N
+   git tag 9.1-N
+   git push origin 9.1-N
    ```
 
 The [release workflow](../.github/workflows/release.yml) builds and tests all targets. Then it publishes a prerelease. The prerelease is not `latest`.
@@ -59,7 +61,7 @@ gh workflow run develop.yml --ref <branch>
 
 The workflow builds, tests, signs and notarizes the head commit like a release. Then it publishes:
 
-- A release `<ffmpeg version>-<short commit>-develop`, for example `8.1.2-07ab0301-develop`, in [ErsatzTV/ffmpeg-develop-builds](https://github.com/ErsatzTV/ffmpeg-develop-builds), with the same assets as a release.
+- A release `<ffmpeg version>-<short commit>-develop`, for example `9.1-0916c581-develop`, in [ErsatzTV/ffmpeg-develop-builds](https://github.com/ErsatzTV/ffmpeg-develop-builds), with the same assets as a release.
 - A docker image `ghcr.io/ersatztv/ersatztv-ffmpeg-develop:<tag>`.
 
 `ffmpeg -version` shows `etv.dev.<short commit>`. A commit is built once; the workflow stops if its develop build already exists. Only the newest 100 develop builds are kept.
@@ -88,11 +90,11 @@ The GitHub macOS runners cannot use VideoToolbox. Before you promote a release t
 
 Use the files from the published prerelease, not CI artifacts. Do these steps on each Mac:
 
-1. Download the archive for the Mac and `SHA256SUMS` with `gh release download 8.1.2-N`. Make sure that the checksum is correct.
+1. Download the archive for the Mac and `SHA256SUMS` with `gh release download 9.1-N`. Make sure that the checksum is correct.
 2. Check the archive, its signature and its notarization:
 
    ```sh
-   sh scripts/check-native-package.sh <archive> <macos64|macosarm64> 8.1.2 etv.N pkg signed
+   sh scripts/check-native-package.sh <archive> <macos64|macosarm64> 9.1 etv.N pkg signed
    ```
 
 3. Run the software and VideoToolbox integration tests of ErsatzTV Next with the extracted programs:
@@ -132,12 +134,14 @@ After a change to the signing setup, also do this test on one Mac: download the 
 
 If the release changes the macOS builds, do the [hardware tests](#test-the-macos-builds-on-hardware) first. Do not promote the release if a test fails.
 
+The first promotion of a new FFmpeg series moves `latest` to the new series, and the Proxmox install scripts follow GitHub's latest release. Promote it only after an ErsatzTV release that runs on the new series.
+
 Get the index digest from the Build section of the release notes. The release workflow writes this section. Then do these steps:
 
 1. Make sure that the digest agrees with the fixed tag:
 
    ```sh
-   docker buildx imagetools inspect ghcr.io/ersatztv/ersatztv-ffmpeg:8.1.2-N
+   docker buildx imagetools inspect ghcr.io/ersatztv/ersatztv-ffmpeg:9.1-N
    ```
 
 2. Make sure that the release workflow built the image:
@@ -151,7 +155,7 @@ Get the index digest from the Build section of the release notes. The release wo
 
    ```sh
    docker buildx imagetools create \
-     -t ghcr.io/ersatztv/ersatztv-ffmpeg:8.1.2 \
+     -t ghcr.io/ersatztv/ersatztv-ffmpeg:9.1 \
      -t ghcr.io/ersatztv/ersatztv-ffmpeg:latest \
      ghcr.io/ersatztv/ersatztv-ffmpeg@sha256:<index digest>
    ```
@@ -159,14 +163,14 @@ Get the index digest from the Build section of the release notes. The release wo
 5. Make sure that both tags have the index digest:
 
    ```sh
-   docker buildx imagetools inspect ghcr.io/ersatztv/ersatztv-ffmpeg:8.1.2
+   docker buildx imagetools inspect ghcr.io/ersatztv/ersatztv-ffmpeg:9.1
    docker buildx imagetools inspect ghcr.io/ersatztv/ersatztv-ffmpeg:latest
    ```
 
 6. Make the release the latest release:
 
    ```sh
-   gh release edit 8.1.2-N --prerelease=false --latest
+   gh release edit 9.1-N --prerelease=false --latest
    ```
 
 7. Make sure that GitHub shows the new release as latest:
