@@ -10,29 +10,29 @@ FROM ${BASE_IMAGE}:${BASE_IMAGE_TAG} AS build
 ENV DEBIAN_FRONTEND="noninteractive"
 ENV MAKEFLAGS="-j4"
 
-ENV AOM=v3.12.0 \
+ENV AOM=v3.14.1 \
     FONTCONFIG=2.16.0 \
-    FREETYPE=2.13.3 \
+    FREETYPE=2.14.3 \
     FRIBIDI=1.0.16 \
-    KVAZAAR=2.3.1 \
+    KVAZAAR=2.3.2 \
     LAME=3.100 \
-    LIBASS=0.17.3 \
-    LIBDAV1D=1.2.1 \
-    LIBSRT=1.5.4 \
+    LIBASS=0.17.5 \
+    LIBDAV1D=1.5.3 \
+    LIBSRT=1.5.5 \
     LIBVIDSTAB=1.1.1 \
-    LIBWEBP=1.5.0 \
+    LIBWEBP=1.6.0 \
     OGG=1.3.5 \
     OPENCOREAMR=0.1.6 \
-    OPENJPEG=2.5.3 \
-    OPUS=1.5.2 \
+    OPENJPEG=2.5.4 \
+    OPUS=1.6 \
     RKMPP=a9380ef333102ac318628f83b5f7a460d377749e \
     RKRGA=1d330cc28551943bed3380261a5a9c6fbd58ff53 \
-    THEORA=1.1.1 \
+    THEORA=1.2.0 \
     VORBIS=1.3.7 \
-    VPX=1.15.0 \
-    X265=3.3 \
+    VPX=1.16.0 \
+    X265=4.2 \
     XVID=1.3.7 \
-    ZIMG=3.0.5
+    ZIMG=3.0.6
 
 RUN apt-get -yqq update && \ 
     apt-get -yq --no-install-recommends install -y \
@@ -277,20 +277,11 @@ RUN cd /tmp/opus && \
 # theora
 RUN mkdir -p /tmp/theora && \
     curl -Lf \
-    http://downloads.xiph.org/releases/theora/libtheora-${THEORA}.tar.gz | \
-    tar -zx --strip-components=1 -C /tmp/theora
+    https://downloads.xiph.org/releases/theora/libtheora-${THEORA}.tar.xz | \
+    tar -Jx --strip-components=1 -C /tmp/theora
 RUN cd /tmp/theora && \
-    cp \
-    /usr/share/automake-1.16/config.guess \
-    config.guess && \
-    cp \
-    /usr/share/automake-1.16/config.sub \
-    config.sub && \
-    curl -fL \
-    'https://gitlab.xiph.org/xiph/theora/-/commit/7288b539c52e99168488dc3a343845c9365617c8.diff' \
-    > png.patch && \
-    patch ./examples/png2theora.c < png.patch && \
     ./configure \
+    --disable-examples \
     --disable-static \
     --enable-shared && \
     make && \
@@ -384,7 +375,7 @@ RUN cd /tmp/x264 && \
 # x265
 RUN mkdir -p /tmp/x265 && \
     curl -Lf \
-    https://github.com/videolan/x265/archive/refs/tags/${X265}.tar.gz | \
+    https://bitbucket.org/multicoreware/x265_git/downloads/x265_${X265}.tar.gz | \
     tar -zx --strip-components=1 -C /tmp/x265
 RUN cd /tmp/x265/build/linux && \
     export CXXFLAGS="-fPIC" && \
