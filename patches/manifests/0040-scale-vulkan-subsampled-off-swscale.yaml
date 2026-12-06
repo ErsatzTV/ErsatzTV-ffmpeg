@@ -1,0 +1,46 @@
+id: scale-vulkan-subsampled-off-swscale
+patch: 0040-avfilter-scale_vulkan-keep-subsampled-conversions-off-swscale.patch
+based_on: n9.1
+status: carried
+upstream:
+  issue: "#24419"   # from the commit's Fixes: line; tracker not checked
+  commits:
+    # master 2026-12-05; not in n9.1 or release/9.1 as of 2026-12-05
+    - 30c7995759  # avfilter/scale_vulkan: keep subsampled conversions off swscale
+dependencies:
+  - scale-vulkan-texture-size   # same file; applies after 0039
+platforms:
+  - linux-vaapi               # next's VAAPI libplacebo path: rgba -> scale_vulkan=format=nv12
+  - linux-vulkan
+  - windows-vulkan
+reproducer: tests/scale-vulkan-subsampled-off-swscale.sh
+samples: []
+failure_without_patch:
+  - "[swscaler] Failed initializing scaling graph (Operation not supported):
+     fmt:rgba csp:gbr ... -> fmt:nv12 csp:bt709"
+  - "reproducer: rgba -> nv12 at 320x240 and 320x480 and rgba -> yuv420p at
+     320x240 fail; the 640x480 control (shader path) passes"
+  - "tests/vulkan-vaapi-reverse-sync.sh (0019) SKIPs: its hwdownload
+     reference fails here too, before the reverse hwmap"
+success_with_patch:
+  - "scale_vulkan converts rgba to nv12 with its own shader, as on 8.1.2"
+  - "reproducer: all three match swscale (luma 52-83 dB, chroma 37-50 dB)"
+notes:
+  - "MECHANISM: 940e407c64 (in 9.0) sends every scale_vulkan format conversion
+     that keeps a dimension through swscale's Vulkan backend, which cannot do
+     subsampled formats. next's VAAPI tonemap path renders rgba with libplacebo
+     and converts it with scale_vulkan=format=nv12:out_range=limited
+     (next:accel/vaapi.rs), so every such job fails on a 9.x build."
+  - "Straight backport. Found by the 0019 reproducer on Arc A380 (iHD 26.3.5,
+     Mesa ANV): 8.1.2-12 passes it, n9.1 + the rebased set fails."
+last_verified:
+  version: n9.1
+  date: 2026-12-05
+  builds:
+    without_patch: n9.1                        # Arch Linux ffmpeg 2:9.1-2; no other ETV patch changes scale_vulkan
+    with_patch: n9.1-etv.dev.a4b781f9          # CI run 47572006321 (PR #113), linux64
+  how: >-
+    tests/scale-vulkan-subsampled-off-swscale.sh on Arch Linux, RX 9060 XT
+    (RADV, Mesa 26.3.1), Arc A380 (ANV 26.3.1) and llvmpipe: unpatched
+    fails, patched passes. 8.1.2-12 passes.
+remove_when: "The build moves to an FFmpeg release that contains 30c7995759"

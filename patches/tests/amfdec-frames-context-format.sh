@@ -125,7 +125,12 @@ case_download() {
 
 case_vpp() {
     local log="$work/vpp.log" rc
-    run_amf "$log" -vf "vpp_amf=w=320:h=180:format=nv12:color_profile=bt709:primaries=bt709:trc=bt709" \
+    # FFmpeg 9.0 renamed primaries/trc to out_primaries/out_trc
+    local color="primaries=bt709:trc=bt709"
+    if "$FFMPEG" -hide_banner -h filter=vpp_amf 2>/dev/null | grep -qE '^ +out_primaries '; then
+        color="out_primaries=bt709:out_trc=bt709"
+    fi
+    run_amf "$log" -vf "vpp_amf=w=320:h=180:format=nv12:color_profile=bt709:$color" \
         -c:v hevc_amf -f null -
     rc=$?
     classify vpp "$rc" "$log" || return

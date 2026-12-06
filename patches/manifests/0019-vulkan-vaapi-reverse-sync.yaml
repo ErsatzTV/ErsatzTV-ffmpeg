@@ -1,6 +1,6 @@
 id: vulkan-vaapi-reverse-sync
 patch: 0019-avutil-vulkan-vaapi-reverse-sync.patch
-based_on: n8.1.2
+based_on: n9.1
 status: local
 upstream:
   issue: null

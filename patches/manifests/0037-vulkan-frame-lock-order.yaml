@@ -1,6 +1,6 @@
 id: vulkan-frame-lock-order
 patch: 0037-avutil-vulkan-lock-shared-frames-in-a-fixed-order.patch
-based_on: n8.1.2
+based_on: n9.1
 status: local
 upstream:
   issue: null
@@ -45,6 +45,11 @@ notes:
   - "scdet_vulkan locks prev and cur with separate ff_vk_exec_add_dep_frame()
      calls and is exposed the same way. It is not changed here; ErsatzTV does
      not use it."
+  - >-
+    n9.1: b3ee8c8920 moved DPB images out of the frame machinery and the
+    decoder no longer mirrors semaphores, so the decoder locks only its output
+    and COINCIDE-mode reference frames together; the first-occurrence check
+    now only gates the reference's out_views dependency.
 last_verified:
   version: n8.1.2
   date: 2026-12-03

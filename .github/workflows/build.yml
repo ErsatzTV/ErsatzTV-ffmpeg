@@ -340,17 +340,17 @@ jobs:
       - name: Readrate regression
         run: |
           /bin/bash patches/tests/readrate-sparse-stream-stall.sh \
-            "pkg/ffmpeg-n$FFMPEG_VERSION-$FFMPEG_EXTRA_VERSION-$TARGET-gpl-8.1/bin/ffmpeg"
+            "pkg/ffmpeg-n$FFMPEG_VERSION-$FFMPEG_EXTRA_VERSION-$TARGET-gpl-9.1/bin/ffmpeg"
 
       - name: Sub2video regression
         run: |
           /bin/bash patches/tests/sub2video-heartbeat-burst.sh \
-            "pkg/ffmpeg-n$FFMPEG_VERSION-$FFMPEG_EXTRA_VERSION-$TARGET-gpl-8.1/bin/ffmpeg"
+            "pkg/ffmpeg-n$FFMPEG_VERSION-$FFMPEG_EXTRA_VERSION-$TARGET-gpl-9.1/bin/ffmpeg"
 
       - name: Subtitles shaping regression
         run: |
           /bin/bash patches/tests/subtitles-complex-shaping.sh \
-            "pkg/ffmpeg-n$FFMPEG_VERSION-$FFMPEG_EXTRA_VERSION-$TARGET-gpl-8.1/bin/ffmpeg"
+            "pkg/ffmpeg-n$FFMPEG_VERSION-$FFMPEG_EXTRA_VERSION-$TARGET-gpl-9.1/bin/ffmpeg"
 
   native-test:
     name: Native test (${{ matrix.target }})
@@ -397,12 +397,12 @@ jobs:
 
       - name: Readrate regression
         if: matrix.readrate
-        run: patches/tests/readrate-sparse-stream-stall.sh "pkg/ffmpeg-n$FFMPEG_VERSION-$FFMPEG_EXTRA_VERSION-$TARGET-gpl-8.1/bin/ffmpeg"
+        run: patches/tests/readrate-sparse-stream-stall.sh "pkg/ffmpeg-n$FFMPEG_VERSION-$FFMPEG_EXTRA_VERSION-$TARGET-gpl-9.1/bin/ffmpeg"
 
       - name: Sub2video regression
         if: matrix.readrate
-        run: patches/tests/sub2video-heartbeat-burst.sh "pkg/ffmpeg-n$FFMPEG_VERSION-$FFMPEG_EXTRA_VERSION-$TARGET-gpl-8.1/bin/ffmpeg"
+        run: patches/tests/sub2video-heartbeat-burst.sh "pkg/ffmpeg-n$FFMPEG_VERSION-$FFMPEG_EXTRA_VERSION-$TARGET-gpl-9.1/bin/ffmpeg"
 
       - name: Subtitles shaping regression
         if: matrix.readrate
-        run: patches/tests/subtitles-complex-shaping.sh "pkg/ffmpeg-n$FFMPEG_VERSION-$FFMPEG_EXTRA_VERSION-$TARGET-gpl-8.1/bin/ffmpeg"
+        run: patches/tests/subtitles-complex-shaping.sh "pkg/ffmpeg-n$FFMPEG_VERSION-$FFMPEG_EXTRA_VERSION-$TARGET-gpl-9.1/bin/ffmpeg"

@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 #
-# Reproducer for
+# Reproducer for the dropped
 #   0005-vulkan-cuda-export-fix.patch
+# n9.1 carries the upstream equivalent (0baa71b53c, 63d0237033), which checks
+# only format[0]; kept as a regression test.
 #
 # Windows/NVIDIA only. The bug is in platform-neutral code, but stock n8.1.2
 # passes on Linux NVIDIA - the Linux driver tolerates the non-exportable memory
@@ -101,14 +103,14 @@ run_export_case() {
     rc=$?
 
     if grep -q "cuImportExternalMemory" "$log"; then
-        echo "FAIL: $name - CUDA rejected the Vulkan memory handle; frames were allocated non-exportable (0005 is missing)"
+        echo "FAIL: $name - CUDA rejected the Vulkan memory handle; frames were allocated non-exportable (the export fix is missing)"
         sed -n 's/^/       | /p' <<<"$(grep cuImportExternalMemory "$log" | head -1)"
         fail=$((fail + 1))
         return
     fi
 
     if grep -q "Unable to export the image" "$log"; then
-        echo "FAIL: $name - Vulkan refused to export the frame memory (0005 is missing)"
+        echo "FAIL: $name - Vulkan refused to export the frame memory (the export fix is missing)"
         fail=$((fail + 1))
         return
     fi

@@ -1,6 +1,6 @@
 id: videotoolbox-caption-sei
 patch: 0016-avcodec-videotoolboxenc-remove-caption-sei-merging.patch
-based_on: n8.1.2
+based_on: n9.1
 status: carried
 upstream:
   issue: https://code.ffmpeg.org/FFmpeg/FFmpeg/pulls/24976

@@ -1,6 +1,6 @@
 id: amfenc-hevc-extradata-order
 patch: 0027-avcodec-amfenc_hevc-put-the-vps-first-in-extradata.patch
-based_on: n8.1.2
+based_on: n9.1
 status: local
 upstream:
   issue: null
@@ -39,6 +39,8 @@ notes:
   - "Polaris (Radeon Pro WX 3200) returns VPS, SPS, PPS and passes without the
      patch. The affected and unaffected runtimes differ in both GPU generation
      and driver branch, so which of the two decides the order is unknown."
+  - >-
+    n9.1: include-block context only.
 last_verified:
   version: n8.1.2
   date: 2026-10-29

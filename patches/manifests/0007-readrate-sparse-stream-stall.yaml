@@ -1,6 +1,6 @@
 id: readrate-sparse-stream-stall
 patch: 0007-ffmpeg_demux-do-not-pace-readrate-on-sparse-streams.patch
-based_on: n8.1.2
+based_on: n9.1
 status: local
 upstream:
   issue: null
@@ -9,8 +9,7 @@ upstream:
   # readrate rework backported by 0006 (dba917bab5 / de6bcf5c05) fixed the
   # per-stream av_usleep() loop but still selects the slowest stream by
   # minimum dts progress, which is always the sparse one. Not yet reported.
-dependencies:
-  - readrate-slowest-stream   # 0007 rewrites the selection loop 0006 introduces
+dependencies: []
 platforms:
   - all                       # fftools demuxer logic; no platform or hwaccel involvement
 reproducer: tests/readrate-sparse-stream-stall.sh
@@ -36,6 +35,10 @@ notes:
   - "-readrate_catchup does not mitigate this; tested at 1000, stalls remain."
   - "Workaround without a rebuild: demux the subtitle from a second -i of the
      same file that has no -readrate, so the throttled input is video/audio only."
+  - >-
+    n9.1 contains 0006's upstream commits (de6bcf5c05, 5c877416a5,
+    e7be06c8bd), so 0006 is dropped; this patch applies unchanged on top.
+    Reproducer not yet rerun on 9.1.
 last_verified:
   version: n8.1.2
   date: 2026-09-27

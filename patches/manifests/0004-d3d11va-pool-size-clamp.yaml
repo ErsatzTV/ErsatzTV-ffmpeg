@@ -1,6 +1,6 @@
 id: d3d11va-pool-size-clamp
 patch: 0004-avutil-hwcontext_d3d11va-only-clamp-pool-size-for-array-textures.patch
-based_on: n8.1.2
+based_on: n9.1
 status: local
 upstream:
   issue: null
@@ -44,6 +44,9 @@ notes:
      2026-08-20 for an unrelated reason (a fixed pool breaks the QSV encoder
      across a filter graph reinit), which is what left this patch untested and
      prompted this manifest."
+  - >-
+    n9.1: context-only rebase; 78f50dc45a added the DXGI_FORMAT_420_OPAQUE
+    bind-flag lines above the removed clamp.
 last_verified:
   version: n8.1.2
   date: 2026-08-20

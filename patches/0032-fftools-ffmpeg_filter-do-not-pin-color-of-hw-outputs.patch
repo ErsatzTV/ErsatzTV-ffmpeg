@@ -1,6 +1,8 @@
+diff --git a/fftools/ffmpeg_filter.c b/fftools/ffmpeg_filter.c
+index c71a19fa47..6f235d713a 100644
 --- a/fftools/ffmpeg_filter.c
 +++ b/fftools/ffmpeg_filter.c
-@@ -2152,6 +2152,7 @@
+@@ -2275,6 +2275,7 @@ static int configure_filtergraph(FilterGraph *fg, FilterGraphThread *fgt)
       * make sure they stay the same if the filtergraph is reconfigured later */
      for (int i = 0; i < fg->nb_outputs; i++) {
          const AVFrameSideData *const *sd;
@@ -8,21 +10,25 @@
          int nb_sd;
          OutputFilter *ofilter = fg->outputs[i];
          OutputFilterPriv *ofp = ofp_from_ofilter(ofilter);
-@@ -2161,8 +2162,15 @@
+@@ -2284,10 +2285,18 @@ static int configure_filtergraph(FilterGraph *fg, FilterGraphThread *fgt)
  
          ofp->width  = av_buffersink_get_w(sink);
          ofp->height = av_buffersink_get_h(sink);
 -        ofp->color_space = av_buffersink_get_colorspace(sink);
 -        ofp->color_range = av_buffersink_get_color_range(sink);
 +        /* Hardware frames cannot be converted by the automatic scale filter,
-+         * so a pinned color space or range would fail every reconfiguration
-+         * after the input's tags change. Only keep what the user asked for. */
++         * so a pinned color space, range or chroma location would fail every
++         * reconfiguration after the input's tags change. Only keep what the
++         * user asked for. */
 +        desc = ofilter->type == AVMEDIA_TYPE_VIDEO ?
 +               av_pix_fmt_desc_get(ofp->format) : NULL;
 +        if (!desc || !(desc->flags & AV_PIX_FMT_FLAG_HWACCEL)) {
 +            ofp->color_space = av_buffersink_get_colorspace(sink);
 +            ofp->color_range = av_buffersink_get_color_range(sink);
++            ofp->chroma_location = av_buffersink_get_chroma_location(sink);
 +        }
          ofp->alpha_mode = av_buffersink_get_alpha_mode(sink);
+-        ofp->chroma_location = av_buffersink_get_chroma_location(sink);
  
          // If the timing parameters are not locked yet, get the tentative values
+         // here but don't lock them. They will only be used if no output frames

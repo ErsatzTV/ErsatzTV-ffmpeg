@@ -1,6 +1,6 @@
 id: sub2video-heartbeat-burst
 patch: 0017-fftools-ffmpeg_filter-keep-sub2video-last_pts-monotonic.patch
-based_on: n8.1.2
+based_on: n9.1
 status: local
 upstream:
   issue: null

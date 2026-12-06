@@ -9,22 +9,24 @@ each unit's bytes and their relative order. Extradata that is already in
 that order, or is not Annex B, is unchanged.
 
 diff --git a/libavcodec/amfenc_hevc.c b/libavcodec/amfenc_hevc.c
+index 4e280fcf15..eb512077df 100644
 --- a/libavcodec/amfenc_hevc.c
 +++ b/libavcodec/amfenc_hevc.c
-@@ -17,10 +17,12 @@
-  */
- 
+@@ -19,11 +19,13 @@
+ #include "libavutil/avassert.h"
+ #include "libavutil/hwcontext_amf.h"
  #include "libavutil/internal.h"
 +#include "libavutil/intreadwrite.h"
  #include "libavutil/mem.h"
  #include "libavutil/opt.h"
+ #include "libavutil/pixdesc.h"
  #include "amfenc.h"
  #include "codec_internal.h"
 +#include "hevc/hevc.h"
  #include <AMF/components/PreAnalysis.h>
  
  #define OFFSET(x) offsetof(AMFEncoderContext, x)
-@@ -159,6 +161,62 @@ static const AVOption options[] = {
+@@ -164,6 +166,62 @@ static const AVOption options[] = {
      { NULL }
  };
  
@@ -87,7 +89,7 @@ diff --git a/libavcodec/amfenc_hevc.c b/libavcodec/amfenc_hevc.c
  static av_cold int amf_encode_init_hevc(AVCodecContext *avctx)
  {
      int                 ret = 0;
-@@ -535,7 +593,7 @@ static av_cold int amf_encode_init_hevc(AVCodecContext *avctx)
+@@ -556,7 +614,7 @@ static av_cold int amf_encode_init_hevc(AVCodecContext *avctx)
      buffer->pVtbl->Release(buffer);
      var.pInterface->pVtbl->Release(var.pInterface);
  

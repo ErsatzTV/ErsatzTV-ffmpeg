@@ -1,6 +1,6 @@
 id: amfdec-query-output-errors
 patch: 0035-avcodec-amfdec-fail-on-query-output-errors.patch
-based_on: n8.1.2
+based_on: n9.1
 status: local
 upstream:
   issue: null
@@ -48,6 +48,8 @@ notes:
      already does; no runtime has been seen returning it from QueryOutput."
   - "RDNA2 (driver 32.0.21045.5002) decodes VP9 with copy_output, so the
      reproducer's copy case skips there; Polaris has no VP9 decode."
+  - >-
+    n9.1: context only (amf_init_dimensions() call, 3b55818764).
 last_verified:
   version: n8.1.2
   date: 2026-11-28

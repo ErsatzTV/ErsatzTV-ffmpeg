@@ -1,6 +1,6 @@
 id: vpp-qsv-pad
 patch: 0009-lavfi-vf_vpp_qsv-add-pad-support-via-mfxExtVPPComposite.patch
-based_on: n8.1.2
+based_on: n9.1
 status: local
 author: McKenzie Pepper (ErsatzTV/ErsatzTV-ffmpeg PR 42, taken as-is; correctness follow-up in 0010)
 upstream:

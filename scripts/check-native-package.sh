@@ -2,7 +2,8 @@
 # Usage: check-native-package.sh <archive> <target> <upstream version> <extra version> <dest> [unsigned|signed]
 # Checks a native build archive's name and layout, extracts it into <dest>, and
 # runs verify-ffmpeg.sh on it. The name must keep ending in
-# -<target>-gpl-8.1.tar.xz: the Proxmox install script globs for it.
+# -<target>-gpl-9.1.tar.xz: the Proxmox install script globs for it, so a
+# series change needs that script updated too.
 # macOS targets must be checked on macOS: they add otool/lipo/vtool checks, and
 # with 'signed' the Developer ID signature and notarization (online).
 set -eu
@@ -28,7 +29,7 @@ case "$signing" in
     *) fail "expected unsigned or signed, got '$signing'" ;;
 esac
 
-name="ffmpeg-n$version-$extra-$target-gpl-8.1"
+name="ffmpeg-n$version-$extra-$target-gpl-9.1"
 [ "$(basename "$archive")" = "$name.$ext" ] ||
     fail "expected $name.$ext, got $(basename "$archive")"
 

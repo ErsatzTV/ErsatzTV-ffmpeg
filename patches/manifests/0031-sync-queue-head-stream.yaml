@@ -1,6 +1,6 @@
 id: sync-queue-head-stream
 patch: 0031-fftools-ffmpeg_sched-schedule-encoder-sync-queues-by-their-head-stream.patch
-based_on: n8.1.2
+based_on: n9.1
 status: local
 upstream:
   issue: null

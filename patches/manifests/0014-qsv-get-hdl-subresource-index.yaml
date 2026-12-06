@@ -1,6 +1,6 @@
 id: qsv-get-hdl-subresource-index
 patch: 0014-qsv-set-the-subresource-index-for-individual-textures-in-get_hdl.patch
-based_on: n8.1.2
+based_on: n9.1
 status: local
 upstream:
   issue: null

@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 #
-# Reproducer for
+# Reproducer for the dropped
 #   0021-avcodec-qsvdec-fix-av1-duplicate-hdr-side-data.patch
+# n9.1 has the fix upstream (4ef55a1bcf); kept as a regression test.
 #
 # The sample is HDR10 AV1 in Matroska with mastering display and content light
 # metadata both in the bitstream and in the container. av1_qsv adds the
@@ -90,7 +91,7 @@ run_case() {
     rc=$?
 
     if grep -q "error code: -17 (File exists)" "$log"; then
-        echo "FAIL: $name - av1_qsv exported duplicate HDR side data; 0021 is missing"
+        echo "FAIL: $name - av1_qsv exported duplicate HDR side data; the fix is missing"
         fail=$((fail + 1))
         return
     fi

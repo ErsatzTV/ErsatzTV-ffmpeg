@@ -97,7 +97,8 @@ make_mpeg2() {
     local out="$1" interlaced="$2"
     local -a flags=()
     if [ "$interlaced" = 1 ]; then
-        flags=(-flags +ilme+ildct -top 1)
+        # setfield, not -top: FFmpeg 9.0 removed -top
+        flags=(-flags +ilme+ildct -vf setfield=tff)
     fi
     "$FFMPEG" -hide_banner -loglevel error -y \
         -f lavfi -i "testsrc2=s=1920x1080:r=30:d=2" \

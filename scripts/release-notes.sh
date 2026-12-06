@@ -40,12 +40,14 @@ elif [ ! -f "release-notes/$tag.md" ]; then
     exit 1
 fi
 
-key() { echo "$1" | awk -F'[.-]' '{ printf "%d %d %d %d\n", $1, $2, $3, $4 }'; }
+# 9.1-N sorts as 9.1.0-N
+key() { echo "$1" | awk '{ split($0, p, "-"); n = split(p[1], v, ".")
+    printf "%d %d %d %d\n", v[1], v[2], (n > 2 ? v[3] : 0), p[2] }'; }
 if [ -n "$develop_tag" ]; then
     prev=$last_release
 else
     current=$(key "$tag")
-    prev=$(git tag -l | grep -Ex '[0-9]+\.[0-9]+\.[0-9]+-[0-9]+' | while read -r t; do
+    prev=$(git tag -l | grep -Ex '[0-9]+(\.[0-9]+){1,2}-[0-9]+' | while read -r t; do
         echo "$(key "$t") $t"
     done | sort -k1,1n -k2,2n -k3,3n -k4,4n | awk -v cur="$current" '
         { split(cur, c, " "); less = 0

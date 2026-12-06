@@ -11,7 +11,7 @@ set -eu
 
 kind=${1:?usage: prune-develop.sh releases|images <repo|image> <keep>} target=${2:?} keep=${3:?}
 case "$keep" in '' | *[!0-9]*) echo "prune-develop: keep must be a non-negative integer" >&2; exit 1 ;; esac
-pattern='^[0-9]+\.[0-9]+\.[0-9]+-[0-9a-f]{8}-develop$'
+pattern='^[0-9]+(\.[0-9]+){1,2}-[0-9a-f]{8}-develop$'
 
 run() {
     if [ -n "${DRY_RUN:-}" ]; then echo "would run: $*"; else "$@"; fi

@@ -1,0 +1,44 @@
+id: scale-vulkan-texture-size
+patch: 0039-avfilter-scale_vulkan-normalize-sampling-by-the-actual-texture-size.patch
+based_on: n9.1
+status: carried
+upstream:
+  issue: "#26111"   # from the commit's Fixes: line; tracker not checked
+  commits:
+    # master 2026-12-05; not in n9.1 or release/9.1 as of 2026-12-05
+    - 181907dd26  # avfilter/scale_vulkan: normalize sampling by the actual texture size
+dependencies: []
+platforms:
+  - linux-vaapi               # DRM imports of 1080p VAAPI surfaces (1088-high frames context)
+  - linux-vulkan
+  - windows-vulkan
+reproducer: tests/scale-vulkan-texture-size.sh
+samples:
+  - samples/h264-1920x1080-coded-1088.mkv   # shared with 0001, 0009 and 0036
+failure_without_patch:
+  - "per the upstream commit: a 1920x1080 image in a 1088-high frames context
+     (DRM import) is sampled as 1088 rows, stretching luma and losing the
+     bottom rows"
+  - "reproducer: VAAPI-decoded frames mapped to Vulkan, scale_vulkan at the
+     same size: luma 30.9 dB against the software decode (chroma exact); the
+     hwupload control (1080-high frames context) is exact"
+success_with_patch:
+  - "sampling uses the texture's own size"
+  - "reproducer: mapped frames identical to the software decode"
+notes:
+  - "Regression in n9.1 against 8.1.2: a344f0976c (9.1 only) normalized
+     sampling by the frames context size. Upstream verified on NVIDIA and asks
+     for an Intel VAAPI retest. Reproduced on AMD (RADV) and Intel (ANV):
+     the same luma 30.9 dB unpatched on both. 8.1.2-12 passes the reproducer."
+  - "Straight backport, taken with 0040 and 0041 (same file, same day)."
+last_verified:
+  version: n9.1
+  date: 2026-12-05
+  builds:
+    without_patch: n9.1                        # Arch Linux ffmpeg 2:9.1-2; no other ETV patch changes scale_vulkan
+    with_patch: n9.1-etv.dev.a4b781f9          # CI run 47572006321 (PR #113), linux64
+  how: >-
+    tests/scale-vulkan-texture-size.sh on Arch Linux, RX 9060 XT (radeonsi
+    VAAPI, RADV, Mesa 26.3.1) and Arc A380 (iHD 26.3.5, ANV 26.3.1):
+    unpatched fails (luma 30.9 dB), patched passes (bit-exact).
+remove_when: "The build moves to an FFmpeg release that contains 181907dd26"

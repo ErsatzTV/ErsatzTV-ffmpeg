@@ -16,14 +16,13 @@ runtime returns the metadata OBU's fixed point values (chromaticity 0.16,
 max luminance 24.8, min luminance 18.14) instead of the 50000/10000 units
 AMFHDRMetadata documents, with the primaries rotated (its red, green and
 blue slots hold blue, red and green). Convert those. Also take
-min_luminance from minMasteringLuminance instead of maxMasteringLuminance,
-and release the metadata buffer, which amf_get_property_buffer() returns
-with a reference.
+min_luminance from minMasteringLuminance instead of maxMasteringLuminance.
 
 diff --git a/libavcodec/amfdec.c b/libavcodec/amfdec.c
+index 6dba595cc3..bf162bb354 100644
 --- a/libavcodec/amfdec.c
 +++ b/libavcodec/amfdec.c
-@@ -393,6 +393,63 @@
+@@ -507,6 +507,63 @@ static AMF_RESULT amf_get_property_buffer(AMFData *object, const wchar_t *name,
      return res;
  }
  
@@ -84,56 +83,15 @@ diff --git a/libavcodec/amfdec.c b/libavcodec/amfdec.c
 +    return 0;
 +}
 +
- static int amf_amfsurface_to_avframe(AVCodecContext *avctx, AMFSurface* surface, AVFrame *frame)
+ static int amf_attach_hdr_metadata(AVCodecContext *avctx, AMFSurface *surface, AVFrame *frame)
  {
-     AMFVariantStruct    var = {0};
-@@ -468,43 +525,14 @@
-         ret = amf_get_property_buffer((AMFData *)surface, AMF_VIDEO_DECODER_HDR_METADATA, &hdrmeta_buffer);
-         if (hdrmeta_buffer != NULL) {
-             AMFHDRMetadata * hdrmeta = (AMFHDRMetadata*)hdrmeta_buffer->pVtbl->GetNative(hdrmeta_buffer);
--            if (ret != AMF_OK)
-+            if (ret != AMF_OK) {
-+                hdrmeta_buffer->pVtbl->Release(hdrmeta_buffer);
-                 return ret;
--            if (hdrmeta != NULL) {
--                AVMasteringDisplayMetadata *mastering = av_mastering_display_metadata_create_side_data(frame);
--                const int chroma_den = 50000;
--                const int luma_den = 10000;
--
--                if (!mastering)
--                    return AVERROR(ENOMEM);
--
--                mastering->display_primaries[0][0] = av_make_q(hdrmeta->redPrimary[0], chroma_den);
--                mastering->display_primaries[0][1] = av_make_q(hdrmeta->redPrimary[1], chroma_den);
--
--                mastering->display_primaries[1][0] = av_make_q(hdrmeta->greenPrimary[0], chroma_den);
--                mastering->display_primaries[1][1] = av_make_q(hdrmeta->greenPrimary[1], chroma_den);
--
--                mastering->display_primaries[2][0] = av_make_q(hdrmeta->bluePrimary[0], chroma_den);
--                mastering->display_primaries[2][1] = av_make_q(hdrmeta->bluePrimary[1], chroma_den);
--
--                mastering->white_point[0] = av_make_q(hdrmeta->whitePoint[0], chroma_den);
--                mastering->white_point[1] = av_make_q(hdrmeta->whitePoint[1], chroma_den);
--
--                mastering->max_luminance = av_make_q(hdrmeta->maxMasteringLuminance, luma_den);
--                mastering->min_luminance = av_make_q(hdrmeta->maxMasteringLuminance, luma_den);
--
--                mastering->has_luminance = 1;
--                mastering->has_primaries = 1;
--                if (hdrmeta->maxContentLightLevel) {
--                   AVContentLightMetadata *light = av_content_light_metadata_create_side_data(frame);
--
--                    if (!light)
--                        return AVERROR(ENOMEM);
--
--                    light->MaxCLL  = hdrmeta->maxContentLightLevel;
--                    light->MaxFALL = hdrmeta->maxFrameAverageLightLevel;
--                }
-             }
-+            ret = hdrmeta ? amf_export_hdr_side_data(avctx, hdrmeta, frame) : 0;
-+            hdrmeta_buffer->pVtbl->Release(hdrmeta_buffer);
-+            if (ret < 0)
-+                return ret;
-         }
+     AMFBuffer *hdrmeta_buffer = NULL;
+@@ -533,7 +590,7 @@ static int amf_attach_hdr_metadata(AVCodecContext *avctx, AMFSurface *surface, A
+         return AVERROR(EINVAL);
      }
-     return 0;
+ 
+-    ret = av_amf_attach_hdr_metadata(frame, hdrmeta);
++    ret = amf_export_hdr_side_data(avctx, hdrmeta, frame);
+     hdrmeta_buffer->pVtbl->Release(hdrmeta_buffer);
+     return ret;
+ }

@@ -1,6 +1,6 @@
 id: d3d11va-render-target-array
 patch: 0003-avutil-hwcontext_d3d11va-restore-render-target-array-restriction.patch
-based_on: n8.1.2
+based_on: n9.1
 status: local
 upstream:
   issue: null

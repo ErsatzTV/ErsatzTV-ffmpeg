@@ -1,6 +1,6 @@
 id: hw-output-color-reconfigure
 patch: 0032-fftools-ffmpeg_filter-do-not-pin-color-of-hw-outputs.patch
-based_on: n8.1.2
+based_on: n9.1
 status: local
 upstream:
   issue: null
@@ -43,6 +43,11 @@ notes:
      change partway fails at the change on QSV, VAAPI and CUDA. next passes
      -noautoscale; without it the reconfiguration also inserts a software scale
      for the pinned output size, which this patch does not change."
+  - >-
+    n9.1: 08a654a564 added chroma location negotiation. Hardware links
+    negotiate it like color space (pick_format() treats them as yuv420p), so
+    chroma_location is no longer pinned on hardware outputs either. The
+    reproducer does not cover chroma location.
 last_verified:
   version: n8.1.2
   date: 2026-11-02

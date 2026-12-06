@@ -1,13 +1,14 @@
 name: Release
 
-# A pushed 8.1.2-N tag builds, tests and publishes that revision as an
-# immutable prerelease. Promotion to :8.1.2/:latest and GitHub "latest" is a
-# separate, manual step (README). Published bytes are never rebuilt: a changed
-# build is a new revision.
+# A pushed <version>-N tag (8.1.2-N, 9.1-N) builds, tests and publishes that
+# revision as an immutable prerelease. Promotion to :<version>/:latest and
+# GitHub "latest" is a separate, manual step (README). Published bytes are
+# never rebuilt: a changed build is a new revision.
 on:
   push:
     tags:
       - '[0-9]*.[0-9]*.[0-9]*-[0-9]*'
+      - '[0-9]*.[0-9]*-[0-9]*'
 
 concurrency:
   group: release-${{ github.ref_name }}

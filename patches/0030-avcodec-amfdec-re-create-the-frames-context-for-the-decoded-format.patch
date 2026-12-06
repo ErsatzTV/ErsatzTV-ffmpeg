@@ -11,18 +11,11 @@ frame. A 10-bit AV1 stream gets it on its first frame, before any filter
 graph is configured.
 
 diff --git a/libavcodec/amfdec.c b/libavcodec/amfdec.c
+index bf162bb354..d7af42138a 100644
 --- a/libavcodec/amfdec.c
 +++ b/libavcodec/amfdec.c
-@@ -33,6 +33,7 @@
- #include "sei.h"
- #include "decode_bsf.h"
- #include "libavutil/mastering_display_metadata.h"
-+#include "libavutil/pixdesc.h"
- 
- #if CONFIG_D3D11VA
- #include "libavutil/hwcontext_d3d11va.h"
-@@ -301,6 +302,35 @@
-     return 0;
+@@ -289,6 +289,30 @@ static int amf_reinit_frames_context(AVCodecContext *avctx, int sw_format,
+     return amf_init_frames_context(avctx, sw_format, new_width, new_height);
  }
  
 +// The frames context is set up at init, before the runtime has parsed a
@@ -46,18 +39,13 @@ diff --git a/libavcodec/amfdec.c b/libavcodec/amfdec.c
 +    width  = hwframes_ctx->width;
 +    height = hwframes_ctx->height;
 +
-+    av_buffer_unref(&avctx->hw_frames_ctx);
-+    avctx->hw_frames_ctx = av_hwframe_ctx_alloc(avctx->hw_device_ctx);
-+    if (!avctx->hw_frames_ctx)
-+        return AVERROR(ENOMEM);
-+
-+    return amf_init_frames_context(avctx, sw_format, width, height);
++    return amf_reinit_frames_context(avctx, sw_format, width, height);
 +}
 +
  static int amf_decode_init(AVCodecContext *avctx)
  {
      AMFDecoderContext *ctx = avctx->priv_data;
-@@ -483,6 +513,9 @@
+@@ -628,6 +652,9 @@ static int amf_amfsurface_to_avframe(AVCodecContext *avctx, AMFSurface* surface,
          frame->format =  AV_PIX_FMT_AMF_SURFACE;
          format_amf = surface->pVtbl->GetFormat(surface);
          avctx->sw_pix_fmt = av_amf_to_av_format(format_amf);

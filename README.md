@@ -65,11 +65,11 @@ Each release has these files:
 
 | File | Contents |
 |---|---|
-| `ffmpeg-n<version>-etv.<revision>-linux64-gpl-8.1.tar.xz` | Linux x86_64 |
-| `ffmpeg-n<version>-etv.<revision>-linuxarm64-gpl-8.1.tar.xz` | Linux arm64 (aarch64) |
-| `ffmpeg-n<version>-etv.<revision>-win64-gpl-8.1.zip` | Windows x86_64 |
-| `ffmpeg-n<version>-etv.<revision>-macos64-gpl-8.1.tar.xz` | macOS x86_64 (Intel) |
-| `ffmpeg-n<version>-etv.<revision>-macosarm64-gpl-8.1.tar.xz` | macOS arm64 (Apple silicon) |
+| `ffmpeg-n<version>-etv.<revision>-linux64-gpl-9.1.tar.xz` | Linux x86_64 |
+| `ffmpeg-n<version>-etv.<revision>-linuxarm64-gpl-9.1.tar.xz` | Linux arm64 (aarch64) |
+| `ffmpeg-n<version>-etv.<revision>-win64-gpl-9.1.zip` | Windows x86_64 |
+| `ffmpeg-n<version>-etv.<revision>-macos64-gpl-9.1.tar.xz` | macOS x86_64 (Intel) |
+| `ffmpeg-n<version>-etv.<revision>-macosarm64-gpl-9.1.tar.xz` | macOS arm64 (Apple silicon) |
 | `ffmpeg-<version>.tar.bz2` | The upstream FFmpeg source release |
 | `ersatztv-ffmpeg-<tag>-src.tar.xz` | This repo and the native build recipe at the release tag |
 | `ersatztv-ffmpeg-<tag>-macos-deps-src.tar` | The source archives of the libraries in the macOS builds, and the `deps.json` that lists them |
@@ -79,7 +79,7 @@ Each archive has one top-level directory. The directory has `bin/ffmpeg`, `bin/f
 
 The macOS programs are signed with the ErsatzTV Developer ID and notarized by Apple. A program that is not in an app bundle cannot hold its notarization ticket. When macOS checks a downloaded program, it gets the ticket from Apple. The programs use the hardened runtime. The x86_64 `ffmpeg` has one entitlement, `com.apple.security.cs.allow-unsigned-executable-memory`, because its `fast_bilinear` scaler generates code at runtime.
 
-The file names keep the same pattern for each release. Tools that find the archive with a pattern, for example `*-linux64-gpl-8.1.tar.xz`, continue to work.
+The file names keep the same pattern for each release of an FFmpeg series. The `-gpl-<major>.<minor>` suffix follows the FFmpeg series, so it changes when the series does: 8.1.2 releases end in `-gpl-8.1`, 9.1 releases in `-gpl-9.1`. Tools that find the archive with a pattern, for example `*-linux64-gpl-9.1.tar.xz`, must update it on a series change.
 
 ### Supported systems
 
