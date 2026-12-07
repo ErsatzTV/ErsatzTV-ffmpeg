@@ -1,0 +1,71 @@
+id: amfdec-surface-color-unknown
+patch: 0044-avcodec-amfdec-keep-the-stream-color-when-the-surface-reports-none.patch
+based_on: n9.1
+status: local
+upstream:
+  issue: null
+  # Not reported yet. amf_read_surface_color() came in with bccaf86a89 (n9.0);
+  # origin/master (d27e50638c, 2026-12-07) still takes any value the surface
+  # returns with AMF_OK.
+  commits: []
+dependencies:
+  - amfdec-query-output-errors  # last patch to touch amfdec.c; also applies to plain n9.1, with offsets only
+platforms:
+  - windows-amf
+  - linux-amf                 # same decoder code; the Linux runtime is untested
+reproducer: tests/amfdec-surface-color-unknown.sh
+samples: []                   # the reproducer makes its clips with libx264/libx265
+failure_without_patch:
+  - "[Parsed_zscale_2] code 3074: no path between colorspaces"
+  - "[fc#1] Error while filtering: Generic error in an external library"
+  - "reproducer compare cases: AMF frame color_space:unknown, software bt709 / smpte170m / bt2020nc"
+success_with_patch:
+  - "AMF-decoded frames carry the bitstream's range, colorspace, primaries and transfer, as a software decode does"
+  - "hwdownload into zscale linearize / tonemap works on BT.2020 PQ and HLG sources"
+notes:
+  - "MECHANISM: amf_read_surface_color() starts from avctx's colour fields
+     (from the parser) and replaces each one with the surface's
+     ColorPrimaries, ColorTransferChar, ColorProfile and ColorRange whenever
+     GetProperty() returns AMF_OK. amf_to_av_*() map AMF's unknown,
+     undefined and reserved values to unspecified, and the function also
+     writes the result back into avctx, so once one surface reports unknown
+     every later frame starts from unspecified too."
+  - "RUNTIME: AMD driver 32.0.32015.7029 (RX 9060 XT, Navi 44) attaches
+     ColorProfile = -1 (AMF_VIDEO_CONVERTER_COLOR_PROFILE_UNKNOWN, documented
+     as the AUTO default) and ColorMatrixCoeff = -1 to every output surface
+     when copy_output is set, although init set the decoder's COLOR_PROFILE to
+     2 (BT.2020) or 1 (BT.709) and the decoder still reports it. Primaries
+     and transfer are not on the surface (AMF_NOT_FOUND). Without copy_output
+     the same runtime leaves ColorProfile off. Driver 32.0.21045 (RX 6600M,
+     680M; .5002 and .29003) and 31.0.21924.61 (WX 3200) never attach it,
+     copy_output or not. Seen with a diagnostic build that logged every
+     surface property."
+  - "The patch keeps the current value whenever the surface's maps to
+     unspecified, for all four fields, so a surface can still correct the
+     parser but never erase what it found."
+  - "ErsatzTV always decodes with -copy_output 1. On the RX 9060 XT, next's
+     amf suite on 9.1 failed 60 of 625 tests (every HDR/DV case that tonemaps
+     with zscale after hwdownload, and HDR → 10-bit pad_color); 8.1.2-12,
+     which never read the surface's colour, passes them."
+last_verified:
+  version: n9.1
+  date: 2026-12-07
+  builds:
+    without_patch: n9.1-etv.dev.43afced5               # develop build of main 43afced
+    with_patch: n9.1-etv.dev.4e64580a.fix0044          # local win64 build, main 4e64580 + 0044
+  how: >-
+    tests/amfdec-surface-color-unknown.sh on Windows 11 through d3d11va.
+    RX 9060 XT (driver 32.0.32015.7029): the unpatched build fails all
+    four cases with -copy_output 1 (and passes all four without it); the
+    patched build and 8.1.2-12 pass all four. RX 6600M and Radeon 680M
+    (32.0.21045.29003): 4/4 with both builds. WX 3200 (31.0.21924.61,
+    adapter 2): 4/4 with both builds without copy_output; with it the two
+    HEVC 10-bit cases skip on AMF error 18, as on any build. ErsatzTV next
+    857ebbd amf suite on the RX 9060 XT: 565/625 unpatched, 621/625 patched. The 60
+    tonemap / HDR pad failures are gone. Three new pad_color failures on the
+    BT.2020 SDR fixture (1080p_hevc_10_bt2020_4x3 → h264 8-bit, ssim 0.840)
+    come from n9.1's vpp_amf, which now copies the frame's colour onto its input
+    surface (910000fe59). With the matrix back, vpp_amf=format=nv12 brightens
+    the output (Y mean 124, 82 expected) unless out_trc is set. One deinterlace crash (0xc0000005) did not reproduce in 5
+    reruns.
+remove_when: "Upstream amf_read_surface_color() ignores unknown surface values"
