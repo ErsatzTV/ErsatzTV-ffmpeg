@@ -1,0 +1,62 @@
+id: rkmppenc-drain-before-forced-idr
+patch: 0043-avcodec-rkmppenc-drain-in-flight-frames-before-forcing-idr.patch
+based_on: n9.1
+status: local
+upstream:
+  issue: null
+  # Not reported yet to nyanmisaka/ffmpeg-rockchip. Its 9.1 branch
+  # (9f4b3ed303, 2026-11-20) still sends MPP_ENC_SET_IDR_FRAME without
+  # draining, from the legacy encode2 callback.
+  commits: []
+dependencies:
+  - rkmpp-rkrga               # 0018 adds rkmppenc
+platforms:
+  - linux-arm64-rkmpp         # rkmppenc is only built for linuxarm64 native and docker linux/arm64
+reproducer: tests/rkmppenc-forced-idr.sh
+samples: []
+failure_without_patch:
+  - "h264_rkmpp / hevc_rkmpp with -force_key_frames 'expr:gte(t,n_forced*2)': keyframes land 1-2 frames early (1.935, 3.937, 5.939, 7.941 s instead of 2.002, 4.004, 6.006, 8.008 s)"
+  - "next rkmpp segment_keyframes::vf_2 (h264) and vf_3 (hevc): segment longer than 4.1s: [5.939267, 4.004000, 0.033367]"
+  - "reproducer h264: keyframes at packets 0 59 119 180 238 (want 0 60 120 180 240)"
+  - "reproducer hevc: keyframes at packets 0 58 118 178 238 (want 0 60 120 180 240)"
+success_with_patch:
+  - "forced keyframes land on the requested frames in the default async mode"
+  - "reproducer: all six cases pass (h264, hevc, both low_delay controls, mjpeg_frames, h264_one_frame)"
+  - "next rkmpp segment_keyframes::vf_1, vf_2, vf_3 pass with #EXTINF:4.004000, 4.004000, 1.968633"
+notes:
+  - "MECHANISM: rkmppenc calls MPP_ENC_SET_IDR_FRAME on the encoder context
+     right before encode_put_frame(). In Rockchip MPP (mpp_enc_impl.c) that
+     sets a context-level ENC_FORCE_IDR flag, consumed and cleared by the next
+     frame the encoder thread dequeues from the head of mFrmIn, not by the
+     frame appended to the tail. In async mode (H26X_ASYNC_FRAMES = 4,
+     MPP_TIMEOUT_NON_BLOCK) 1-2 earlier frames are still queued and take the
+     IDR. KEY_INPUT_IDR_REQ exists in mpp_meta.h but mpp_enc_impl.c does not
+     read it (checked MPP a9380ef3 and 848b885f), so there is no per-frame
+     request to use instead."
+  - "-flags low_delay selects MPP_TIMEOUT_BLOCK, which keeps one frame in
+     flight; forced keyframes are already exact there, so the reproducer's
+     low_delay cases are controls."
+  - "The patch converts rkmppenc from encode2 (FF_CODEC_ENCODE_CB) to
+     FF_CODEC_RECEIVE_PACKET_CB with one pending AVFrame. When the pending
+     H.264/HEVC frame is AV_PICTURE_TYPE_I and frames are in flight, it drains
+     packets with MPP_TIMEOUT_BLOCK until none are left, then sets the IDR and
+     submits the frame. Other frames keep async pipelining, so the cost is one
+     pipeline drain per forced keyframe. EOS keeps the send/get loop that
+     mjpeg_rkmpp needs."
+last_verified:
+  version: n9.1
+  date: 2026-12-06
+  builds:
+    without_patch: n9.1-etv.dev.43afced5       # develop build 9.1-43afced5-develop, linuxarm64
+    with_patch: n9.1-etv.dev.43afced5 + 0043   # local linuxarm64 native build
+  how: >-
+    tests/rkmppenc-forced-idr.sh on an Orange Pi 5 Plus (RK3588, vendor 6.1
+    BSP kernel): unpatched fails h264 and hevc on every run (3 of 3, keyframes
+    0-2 packets early) and passes the controls; patched passes all cases on
+    every run. Also checked patched: full HLS with AAC, software nv12 input,
+    back-to-back forced IDRs, a 1-frame clip, mjpeg_rkmpp (30/30 frames) and
+    next's rkmpp segment_keyframes (vf_1, vf_2, vf_3 pass). Docker
+    linux/arm64 was not tested.
+remove_when: >-
+  Upstream ffmpeg-rockchip drains before MPP_ENC_SET_IDR_FRAME, or Rockchip
+  MPP honours a per-frame KEY_INPUT_IDR_REQ and rkmppenc uses it.
