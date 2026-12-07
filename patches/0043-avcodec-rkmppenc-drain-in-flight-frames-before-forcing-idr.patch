@@ -1,0 +1,147 @@
+rkmppenc forces keyframes by sending MPP_ENC_SET_IDR_FRAME on the encoder
+context right before encode_put_frame(). In Rockchip MPP's async encoder path
+(mpp_enc_impl.c), MPP_ENC_SET_IDR_FRAME sets a context-level ENC_FORCE_IDR
+flag that is consumed and cleared by whichever frame the encoder thread next
+dequeues from the head of mFrmIn, not by the frame just appended to the tail.
+With frames already queued inside MPP (async mode, H26X_ASYNC_FRAMES = 4),
+the forced IDR lands 1-2 frames early, missing HLS segment split boundaries.
+
+Convert rkmppenc from legacy encode2 to FF_CODEC_RECEIVE_PACKET_CB so it can
+hold a pending AV_PICTURE_TYPE_I frame and drain in-flight packets with
+MPP_TIMEOUT_BLOCK until the MPP queue is empty before issuing
+MPP_ENC_SET_IDR_FRAME and submitting the keyframe. Non-keyframe frames keep
+full async pipelining, and EOS flushing preserves the existing send/get loop
+required by mjpeg_rkmpp.
+
+diff --git a/libavcodec/rkmppenc.c b/libavcodec/rkmppenc.c
+index 5367465..4518511 100644
+--- a/libavcodec/rkmppenc.c
++++ b/libavcodec/rkmppenc.c
+@@ -1035,8 +1035,7 @@ exit:
+     return ret;
+ }
+ 
+-static int rkmpp_encode_frame(AVCodecContext *avctx, AVPacket *packet,
+-                              const AVFrame *frame, int *got_packet)
++static int rkmpp_receive_packet(AVCodecContext *avctx, AVPacket *packet)
+ {
+     RKMPPEncContext *r = avctx->priv_data;
+     MPPEncFrame *mpp_enc_frame = NULL;
+@@ -1048,34 +1047,56 @@ static int rkmpp_encode_frame(AVCodecContext *avctx, AVPacket *packet,
+                    ? MPP_TIMEOUT_NON_BLOCK : MPP_TIMEOUT_BLOCK;
+ 
+     if (get_used_frame_count(r->frame_list) > r->async_frames)
+-        goto get;
++        return rkmpp_get_packet(avctx, packet, MPP_TIMEOUT_BLOCK);
++
++    if (!r->pending_frame->buf[0]) {
++        ret = ff_encode_get_frame(avctx, r->pending_frame);
++        if (ret == AVERROR(EAGAIN))
++            return rkmpp_get_packet(avctx, packet, MPP_TIMEOUT_NON_BLOCK);
++        if (ret == AVERROR_EOF) {
++            mpp_enc_frame = rkmpp_submit_frame(avctx, NULL);
++            if (!mpp_enc_frame) {
++                av_log(avctx, AV_LOG_ERROR, "Failed to submit EOS frame\n");
++                return AVERROR(ENOMEM);
++            }
++            for (;;) {
++                do {
++                    ret = rkmpp_send_frame(avctx, mpp_enc_frame);
++                } while (ret == AVERROR(EAGAIN));
++                if (ret < 0)
++                    return ret;
++                ret = rkmpp_get_packet(avctx, packet, timeout);
++                if (ret != AVERROR(EAGAIN))
++                    return ret;
++            }
++        }
++        if (ret < 0)
++            return ret;
++    }
++
++    if ((avctx->codec_id == AV_CODEC_ID_H264 ||
++         avctx->codec_id == AV_CODEC_ID_HEVC) &&
++        r->pending_frame->pict_type == AV_PICTURE_TYPE_I &&
++        get_used_frame_count(r->frame_list) > 0) {
++        /* MPP_ENC_SET_IDR_FRAME sets a context-level flag consumed by the next
++         * frame dequeued from MPP's input queue; drain in-flight frames first. */
++        return rkmpp_get_packet(avctx, packet, MPP_TIMEOUT_BLOCK);
++    }
+ 
+-    mpp_enc_frame = rkmpp_submit_frame(avctx, (AVFrame *)frame);
++    mpp_enc_frame = rkmpp_submit_frame(avctx, r->pending_frame);
++    av_frame_unref(r->pending_frame);
+     if (!mpp_enc_frame) {
+         av_log(avctx, AV_LOG_ERROR, "Failed to submit frame on input\n");
+         return AVERROR(ENOMEM);
+     }
+ 
+-send:
+-    ret = rkmpp_send_frame(avctx, mpp_enc_frame);
+-    if (ret == AVERROR(EAGAIN))
+-        goto send;
+-    else if (ret)
+-        return ret;
+-
+-get:
+-    ret = rkmpp_get_packet(avctx, packet, timeout);
+-    if (!frame && ret == AVERROR(EAGAIN))
+-        goto send;
+-    if (ret == AVERROR_EOF ||
+-        ret == AVERROR(EAGAIN))
+-        *got_packet = 0;
+-    else if (ret)
++    do {
++        ret = rkmpp_send_frame(avctx, mpp_enc_frame);
++    } while (ret == AVERROR(EAGAIN));
++    if (ret < 0)
+         return ret;
+-    else
+-        *got_packet = 1;
+ 
+-    return 0;
++    return rkmpp_get_packet(avctx, packet, timeout);
+ }
+ 
+ static av_cold int rkmpp_encode_close(AVCodecContext *avctx)
+@@ -1085,6 +1106,8 @@ static av_cold int rkmpp_encode_close(AVCodecContext *avctx)
+     r->cfg_init = 0;
+     r->async_frames = 0;
+ 
++    av_frame_free(&r->pending_frame);
++
+     if (r->mcfg) {
+         mpp_enc_cfg_deinit(r->mcfg);
+         r->mcfg = NULL;
+@@ -1147,6 +1170,10 @@ static av_cold int rkmpp_encode_init(AVCodecContext *avctx)
+     r->cfg_init = 0;
+     r->async_frames = 0;
+ 
++    r->pending_frame = av_frame_alloc();
++    if (!r->pending_frame)
++        return AVERROR(ENOMEM);
++
+     if ((coding_type = rkmpp_get_coding_type(avctx)) == MPP_VIDEO_CodingUnused) {
+         av_log(avctx, AV_LOG_ERROR, "Unknown codec id: %d\n", avctx->codec_id);
+         return AVERROR(ENOSYS);
+diff --git a/libavcodec/rkmppenc.h b/libavcodec/rkmppenc.h
+index e373422..ce865ae 100644
+--- a/libavcodec/rkmppenc.h
++++ b/libavcodec/rkmppenc.h
+@@ -69,6 +69,7 @@ typedef struct RKMPPEncContext {
+ 
+     MPPEncFrame       *frame_list;
+     int                async_frames;
++    AVFrame           *pending_frame;
+ 
+     int                rc_mode;
+     int                qp_init;
+@@ -307,7 +308,7 @@ const FFCodec ff_##x##_rkmpp_encoder = { \
+     .p.priv_class   = &x##_rkmpp_encoder_class, \
+     .init           = rkmpp_encode_init, \
+     .close          = rkmpp_encode_close, \
+-    FF_CODEC_ENCODE_CB(rkmpp_encode_frame), \
++    FF_CODEC_RECEIVE_PACKET_CB(rkmpp_receive_packet), \
+     .p.capabilities = AV_CODEC_CAP_DELAY | AV_CODEC_CAP_HARDWARE, \
+     .caps_internal  = FF_CODEC_CAP_NOT_INIT_THREADSAFE | \
+                       FF_CODEC_CAP_INIT_CLEANUP, \
