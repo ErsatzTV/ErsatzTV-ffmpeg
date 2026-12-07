@@ -1,0 +1,65 @@
+amf_read_surface_color() replaces the frame's primaries, transfer, colorspace
+and range with whatever the output surface reports whenever GetProperty()
+succeeds, and maps the AMF "unknown" values to unspecified. Some runtimes
+set a property to its unknown value instead of leaving it out: with
+copy_output, AMD driver 32.0.32015.7029 (RX 9060 XT) puts ColorProfile -1
+(and ColorMatrixCoeff -1) on every output surface, although the decoder was
+given COLOR_PROFILE 2 or 1 at init and still reports it. Every frame then
+loses the matrix the bitstream signalled, so zscale fails with "no path
+between colorspaces" on BT.2020 sources, and BT.709/BT.601 lose theirs too.
+Older runtimes (32.0.21045, 31.0.21924) don't set the property.
+
+Keep the current value unless the surface names one.
+
+diff --git a/libavcodec/amfdec.c b/libavcodec/amfdec.c
+index 36457d5..2026537 100644
+--- a/libavcodec/amfdec.c
++++ b/libavcodec/amfdec.c
+@@ -478,26 +478,39 @@ static void amf_read_surface_color(AVCodecContext *avctx, AMFSurface *surface,
+     enum AVColorSpace colorspace = avctx->colorspace;
+     enum AVColorRange range = avctx->color_range;
+ 
++    /* Some drivers set unknown values (e.g. ColorProfile -1) instead of omitting them. */
+     res = surface->pVtbl->GetProperty(surface, AMF_VIDEO_DECODER_COLOR_PRIMARIES, &var);
+-    if (res == AMF_OK)
+-        primaries = amf_to_av_primaries((enum AMF_COLOR_PRIMARIES_ENUM)var.int64Value);
++    if (res == AMF_OK) {
++        enum AVColorPrimaries val = amf_to_av_primaries((enum AMF_COLOR_PRIMARIES_ENUM)var.int64Value);
++        if (val != AVCOL_PRI_UNSPECIFIED)
++            primaries = val;
++    }
+     AMFVariantClear(&var);
+ 
+     res = surface->pVtbl->GetProperty(surface, AMF_VIDEO_DECODER_COLOR_TRANSFER_CHARACTERISTIC, &var);
+-    if (res == AMF_OK)
+-        trc = amf_to_av_trc((enum AMF_COLOR_TRANSFER_CHARACTERISTIC_ENUM)var.int64Value);
++    if (res == AMF_OK) {
++        enum AVColorTransferCharacteristic val = amf_to_av_trc((enum AMF_COLOR_TRANSFER_CHARACTERISTIC_ENUM)var.int64Value);
++        if (val != AVCOL_TRC_UNSPECIFIED)
++            trc = val;
++    }
+     AMFVariantClear(&var);
+ 
+     res = surface->pVtbl->GetProperty(surface, AMF_VIDEO_DECODER_COLOR_PROFILE, &var);
+-    if (res == AMF_OK)
+-        colorspace = amf_to_av_colorspace((enum AMF_VIDEO_CONVERTER_COLOR_PROFILE_ENUM)var.int64Value);
++    if (res == AMF_OK) {
++        enum AVColorSpace val = amf_to_av_colorspace((enum AMF_VIDEO_CONVERTER_COLOR_PROFILE_ENUM)var.int64Value);
++        if (val != AVCOL_SPC_UNSPECIFIED)
++            colorspace = val;
++    }
+     AMFVariantClear(&var);
+ 
+     if (primaries != AVCOL_PRI_UNSPECIFIED || trc != AVCOL_TRC_UNSPECIFIED ||
+          colorspace != AVCOL_SPC_UNSPECIFIED) {
+         res = surface->pVtbl->GetProperty(surface, AMF_VIDEO_DECODER_COLOR_RANGE, &var);
+-        if (res == AMF_OK)
+-            range = amf_to_av_range((enum AMF_COLOR_RANGE_ENUM)var.int64Value);
++        if (res == AMF_OK) {
++            enum AVColorRange val = amf_to_av_range((enum AMF_COLOR_RANGE_ENUM)var.int64Value);
++            if (val != AVCOL_RANGE_UNSPECIFIED)
++                range = val;
++        }
+         AMFVariantClear(&var);
+     }
+     avctx->color_primaries = primaries;
