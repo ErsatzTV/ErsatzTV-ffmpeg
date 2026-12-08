@@ -1,0 +1,74 @@
+id: amf-component-surface-lifetime
+patch: 0045-lavfi-lavc-amf-keep-components-alive-until-their-surfaces-are-released.patch
+based_on: n9.1
+status: local
+upstream:
+  issue: null
+  # Not reported yet. Confirmed on n9.1 (74e4393595) and n8.1.2.
+  commits: []
+dependencies:
+  - amfdec-surface-color-unknown  # last patch to touch amfdec.c; vf_amf_common.* hunks apply to plain n9.1
+platforms:
+  - windows-amf
+  - linux-amf                     # same filter and decoder code; Linux runtime untested
+reproducer: tests/amf-component-surface-lifetime.sh
+samples:
+  - samples/h264-1920x1080-coded-1088.mkv   # shared with 0001, 0009, and 0036
+failure_without_patch:
+  - "FAIL: vpp - PoolOwner destroyed while ActiveSurfaces=2 were still held downstream; 0045 is missing"
+  - "FAIL: vpp - triggered 0xC0000005 UAF Access Violation (ActiveSurfaces=2 at PoolOwner dtor); 0045 is missing"
+  - "FAIL: amfdec - dec0 destroyed decoder observer CS while enc0 was still alive/draining; 0045 is missing"
+  - "ffmpeg exited with exit code: 0xc0000005"
+  - "ntdll!RtlpWaitOnCriticalSection+0xbd (ntdll.dll+0x1a12d, WRITE_ADDRESS 0x24) via amfrtdrv64+0x468a00 (OnSurfaceDataRelease)"
+  - "amfrtdrv64.dll+0x468cc6 (walking freed active-surface std::list in OnSurfaceDataRelease)"
+success_with_patch:
+  - "PASS: vpp - all 4 PoolOwner teardowns had ActiveSurfaces=0"
+  - "PASS: amfdec - decoder observer CS destroyed cleanly after downstream surfaces released"
+  - "AMFComponent::Terminate()/Release() never runs until after all downstream AMFSurface::Release() calls complete"
+notes:
+  - "MECHANISM: AMF filter components (e.g. AMFVideoConverter in vpp_amf)
+     allocate output surfaces from an internal AMFRenderTargetSurfacePoolOwner
+     that registers itself as an AMFSurfaceObserver. Inside amfrtdrv64.dll
+     (32.0.21045.29003), AMFSurfaceImpl::NotifyObservers copies raw,
+     non-refcounted AMFSurfaceObserver pointers into a stack-local std::list,
+     unlocks the surface observer list, and invokes OnSurfaceDataRelease() on
+     each observer. When filter_thread exits on EOF and runs
+     avfilter_graph_free() -> amf_filter_uninit() -> Terminate()/Release()
+     concurrently with enc0:0:h264_amf releasing an output surface via
+     amf_release_attached_frame_ref -> av_frame_free -> amf_free_amfsurface ->
+     AMFSurfaceImpl::Release(), ~AMFRenderTargetSurfacePoolOwner's
+     RemoveObserver() arrives too late: it deletes its CRITICAL_SECTION and
+     frees the pool owner while enc0 enters OnSurfaceDataRelease."
+  - "BACKEND INDEPENDENCE: Reproduced across d3d11va+amf@dx, standalone
+     amf=hw, and dxva2+amf@dx9 (OpenCL). Not caused by 0036."
+  - "AMFDEC SCOPE: With -copy_output 1 (ErsatzTV default), amfdec copies to
+     un-observed surfaces and releases internal surfaces synchronously inside
+     dec0. With -copy_output 0 (upstream FFmpeg default), AMFVideoDecoderUVDImpl
+     registers itself as an AMFSurfaceObserver invoked by downstream threads
+     while dec0 tears down in amf_decode_close — the exact same UAF class. The
+     patch protects both vf_amf_common.c (vpp_amf, sr_amf, frc_amf, vqe_amf)
+     and amfdec.c."
+  - "ORDERING: Each emitted AVFrame's surface-release buffer holds a reference
+     to a refcounted component wrapper (which also holds amf_device_ref /
+     device_ctx_ref). The surface free callback calls surface->Release()
+     strictly before av_buffer_unref(&component_ref), guaranteeing that
+     component->Terminate()/Release() and AMFContext teardown never race with
+     any AMFSurface::Release()."
+last_verified:
+  version: n9.1
+  date: 2026-12-07
+  builds:
+    without_patch: n9.1-etv.dev.6a42eb64
+    with_patch: n9.1-etv.dev.6a42eb64 + 0045
+  how: >-
+    tests/amf-component-surface-lifetime.sh (dynamic amfrtdrv64.dll RVA
+    resolution) on Windows 11 across two AMD driver branches: RDNA2
+    (RX 6600M + Radeon 680M; amfrtdrv64.dll 32.0.21045.29003, both default
+    invariant check and TRIGGER_CRASH=1 with Full Page Heap) and RX 9060 XT
+    (amfrtdrv64.dll 32.0.32015.7029). Unpatched: FAIL on both vpp
+    (ActiveSurfaces=2 at PoolOwner dtor; 0xC0000005 UAF AV on RDNA2 with
+    TRIGGER_CRASH=1) and
+    amfdec (dec0 destroyed decoder observer CS while enc0 was still alive).
+    Patched: PASS on both vpp (all 4 PoolOwner teardowns ActiveSurfaces=0) and
+    amfdec on both machines.
+remove_when: "Upstream FFmpeg keeps AMF filter/decoder components alive until all emitted AMFSurfaces are released"
