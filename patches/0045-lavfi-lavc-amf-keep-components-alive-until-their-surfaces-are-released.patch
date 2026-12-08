@@ -1,0 +1,418 @@
+AMF filter components (AMFVideoConverter, etc.) and AMF decoders (with
+copy_output=0) register internal surface-pool observers (AMFSurfaceObserver)
+on the AMFSurfaces they output. Inside amfrtdrv64.dll, AMFSurfaceImpl's
+observer notification copies raw, non-refcounted AMFSurfaceObserver pointers
+into a local list, unlocks the surface observer list, and invokes
+OnSurfaceDataRelease() on each observer.
+
+In FFmpeg's threaded pipeline, filter_thread (or decoder_thread) exits as
+soon as it finishes pushing EOF and immediately calls avfilter_graph_free()
+/ avcodec_free_context(), which runs component->Terminate() and Release()
+while downstream threads (e.g. h264_amf encoder) still hold output AVFrames
+referencing those AMFSurfaces. If AMFSurfaceImpl::Release() has already
+copied the raw observer pointer when Terminate()/Release() destroys the
+component's surface pool and deletes its CRITICAL_SECTION, the downstream
+thread hits a use-after-free (0xC0000005 in ntdll!RtlpWaitOnCriticalSection
+or amfrtdrv64.dll).
+
+Keep each AMF filter component (and pre_converter, if any) and each AMF
+decoder component, together with a reference to its AMF hardware device
+context, inside a refcounted AVBufferRef whose free callback runs
+Terminate() and Release(). Have every emitted AVFrame's surface-release
+buffer hold a reference to that component buffer and release the AMFSurface
+strictly before unreffing the component buffer, so Terminate()/Release()
+never run while any output surface is still alive.
+
+diff --git a/libavcodec/amfdec.c b/libavcodec/amfdec.c
+index 2026537..9a53ef6 100644
+--- a/libavcodec/amfdec.c
++++ b/libavcodec/amfdec.c
+@@ -22,6 +22,7 @@
+ #include "amfdec.h"
+ #include "codec_internal.h"
+ #include "hwconfig.h"
++#include "libavutil/mem.h"
+ #include "libavutil/time.h"
+ #include "decode.h"
+ #include "h264.h"
+@@ -61,10 +62,65 @@ static const AVCodecHWConfigInternal *const amf_hw_configs[] = {
+     NULL
+ };
+ 
++typedef struct AMFDecoderRef {
++    AMFComponent *decoder;
++    AVBufferRef  *device_ctx_ref;
++} AMFDecoderRef;
++
++typedef struct AMFDecSurfaceRef {
++    AMFSurface  *surface;
++    AVBufferRef *decoder_ref;
++} AMFDecSurfaceRef;
++
++static void amf_decoder_ref_free(void *opaque, uint8_t *data)
++{
++    AMFDecoderRef *ref = (AMFDecoderRef *)data;
++
++    if (ref->decoder) {
++        ref->decoder->pVtbl->Terminate(ref->decoder);
++        ref->decoder->pVtbl->Release(ref->decoder);
++    }
++    av_buffer_unref(&ref->device_ctx_ref);
++    av_free(ref);
++}
++
+ static void amf_free_amfsurface(void *opaque, uint8_t *data)
+ {
+-    AMFSurface *surface = (AMFSurface*)(data);
+-    surface->pVtbl->Release(surface);
++    AMFDecSurfaceRef *ref = (AMFDecSurfaceRef *)opaque;
++
++    ref->surface->pVtbl->Release(ref->surface);
++    av_buffer_unref(&ref->decoder_ref);
++    av_free(ref);
++}
++
++static AVBufferRef *amf_create_surface_buf(AMFDecoderContext *ctx, AMFSurface *surface)
++{
++    AMFDecSurfaceRef *sref;
++    AVBufferRef *buf;
++
++    sref = av_mallocz(sizeof(*sref));
++    if (!sref)
++        return NULL;
++
++    sref->surface = surface;
++    if (ctx->decoder_ref) {
++        sref->decoder_ref = av_buffer_ref(ctx->decoder_ref);
++        if (!sref->decoder_ref) {
++            av_free(sref);
++            return NULL;
++        }
++    }
++
++    buf = av_buffer_create((uint8_t *)surface, sizeof(surface),
++                           amf_free_amfsurface, sref,
++                           AV_BUFFER_FLAG_READONLY);
++    if (!buf) {
++        av_buffer_unref(&sref->decoder_ref);
++        av_free(sref);
++        return NULL;
++    }
++
++    return buf;
+ }
+ 
+ static int amf_legacy_driver_no_bitness_detect(AVAMFDeviceContext    *amf_device_ctx)
+@@ -226,6 +282,27 @@ static int amf_init_decoder(AVCodecContext *avctx)
+         av_log(avctx, AV_LOG_ERROR, "Decoder initialization failed with error %d\n", res);
+         return AVERROR(EINVAL);
+     }
++
++    {
++        AMFDecoderRef *dref = av_mallocz(sizeof(*dref));
++        if (!dref)
++            return AVERROR(ENOMEM);
++
++        dref->device_ctx_ref = av_buffer_ref(ctx->device_ctx_ref);
++        if (!dref->device_ctx_ref) {
++            av_free(dref);
++            return AVERROR(ENOMEM);
++        }
++        dref->decoder = ctx->decoder;
++
++        ctx->decoder_ref = av_buffer_create((uint8_t *)dref, sizeof(*dref),
++                                            amf_decoder_ref_free, NULL, 0);
++        if (!ctx->decoder_ref) {
++            av_buffer_unref(&dref->device_ctx_ref);
++            av_free(dref);
++            return AVERROR(ENOMEM);
++        }
++    }
+     return 0;
+ }
+ 
+@@ -233,7 +310,10 @@ static int amf_decode_close(AVCodecContext *avctx)
+ {
+     AMFDecoderContext *ctx = avctx->priv_data;
+ 
+-    if (ctx->decoder) {
++    if (ctx->decoder_ref) {
++        av_buffer_unref(&ctx->decoder_ref);
++        ctx->decoder = NULL;
++    } else if (ctx->decoder) {
+         ctx->decoder->pVtbl->Terminate(ctx->decoder);
+         ctx->decoder->pVtbl->Release(ctx->decoder);
+         ctx->decoder = NULL;
+@@ -635,6 +715,7 @@ static int amf_attach_hdr_metadata(AVCodecContext *avctx, AMFSurface *surface, A
+ 
+ static int amf_amfsurface_to_avframe(AVCodecContext *avctx, AMFSurface* surface, AVFrame *frame)
+ {
++    AMFDecoderContext   *ctx = avctx->priv_data;
+     AMFVariantStruct    var = {0};
+     AMFPlane            *plane;
+     int                 i;
+@@ -657,9 +738,7 @@ static int amf_amfsurface_to_avframe(AVCodecContext *avctx, AMFSurface* surface,
+         frame->height = avctx->height;
+ 
+         ////
+-        frame->buf[0] = av_buffer_create((uint8_t *)surface, sizeof(surface),
+-                                    amf_free_amfsurface, (void*)avctx,
+-                                    AV_BUFFER_FLAG_READONLY);
++        frame->buf[0] = amf_create_surface_buf(ctx, surface);
+         AMF_RETURN_IF_FALSE(avctx, !!frame->buf[0], AVERROR(ENOMEM), "av_buffer_create for amf surface failed.");
+ 
+         frame->data[0] = (uint8_t *)surface;
+@@ -680,9 +759,7 @@ static int amf_amfsurface_to_avframe(AVCodecContext *avctx, AMFSurface* surface,
+             frame->linesize[i] = plane->pVtbl->GetHPitch(plane);
+         }
+ 
+-        frame->buf[0] = av_buffer_create((uint8_t *)surface, sizeof(surface),
+-                                     amf_free_amfsurface, (void*)avctx,
+-                                     AV_BUFFER_FLAG_READONLY);
++        frame->buf[0] = amf_create_surface_buf(ctx, surface);
+         AMF_RETURN_IF_FALSE(avctx, !!frame->buf[0], AVERROR(ENOMEM), "av_buffer_create for amf surface failed.");
+ 
+         format_amf = surface->pVtbl->GetFormat(surface);
+diff --git a/libavcodec/amfdec.h b/libavcodec/amfdec.h
+index f17c722..6cf2a18 100644
+--- a/libavcodec/amfdec.h
++++ b/libavcodec/amfdec.h
+@@ -43,6 +43,7 @@ typedef struct AMFDecoderContext {
+ 
+     //decoder
+     AMFComponent       *decoder; ///< AMF decoder object
++    AVBufferRef        *decoder_ref;
+     AMF_SURFACE_FORMAT  format;  ///< AMF surface format
+ 
+     // common decoder options
+diff --git a/libavfilter/vf_amf_common.c b/libavfilter/vf_amf_common.c
+index e1d0b42..1cca189 100644
+--- a/libavfilter/vf_amf_common.c
++++ b/libavfilter/vf_amf_common.c
+@@ -61,21 +61,132 @@ int amf_filter_init(AVFilterContext *avctx)
+     return 0;
+ }
+ 
+-void amf_filter_uninit(AVFilterContext *avctx)
++typedef struct AMFComponentRef {
++    AMFComponent *component;
++    AMFComponent *pre_converter;
++    AVBufferRef  *amf_device_ref;
++} AMFComponentRef;
++
++typedef struct AMFSurfaceRef {
++    AMFSurface  *surface;
++    AVBufferRef *component_ref;
++} AMFSurfaceRef;
++
++static void amf_component_ref_free(void *opaque, uint8_t *data)
+ {
+-    AMFFilterContext *ctx = avctx->priv;
++    AMFComponentRef *ref = (AMFComponentRef *)data;
+ 
+-    if (ctx->component) {
+-        ctx->component->pVtbl->Terminate(ctx->component);
+-        ctx->component->pVtbl->Release(ctx->component);
+-        ctx->component = NULL;
++    if (ref->component) {
++        ref->component->pVtbl->Terminate(ref->component);
++        ref->component->pVtbl->Release(ref->component);
+     }
++    if (ref->pre_converter) {
++        ref->pre_converter->pVtbl->Terminate(ref->pre_converter);
++        ref->pre_converter->pVtbl->Release(ref->pre_converter);
++    }
++    av_buffer_unref(&ref->amf_device_ref);
++    av_free(ref);
++}
+ 
+-    if (ctx->pre_converter) {
+-        ctx->pre_converter->pVtbl->Terminate(ctx->pre_converter);
+-        ctx->pre_converter->pVtbl->Release(ctx->pre_converter);
++static void amf_release_components(AMFFilterContext *ctx)
++{
++    if (ctx->component_ref) {
++        av_buffer_unref(&ctx->component_ref);
++        ctx->component     = NULL;
+         ctx->pre_converter = NULL;
++    } else {
++        if (ctx->component) {
++            ctx->component->pVtbl->Terminate(ctx->component);
++            ctx->component->pVtbl->Release(ctx->component);
++            ctx->component = NULL;
++        }
++        if (ctx->pre_converter) {
++            ctx->pre_converter->pVtbl->Terminate(ctx->pre_converter);
++            ctx->pre_converter->pVtbl->Release(ctx->pre_converter);
++            ctx->pre_converter = NULL;
++        }
+     }
++}
++
++static int amf_ensure_component_ref(AMFFilterContext *ctx)
++{
++    AMFComponentRef *comp;
++
++    if (ctx->component_ref || !ctx->component)
++        return 0;
++
++    comp = av_mallocz(sizeof(*comp));
++    if (!comp)
++        return AVERROR(ENOMEM);
++
++    if (ctx->amf_device_ref) {
++        comp->amf_device_ref = av_buffer_ref(ctx->amf_device_ref);
++        if (!comp->amf_device_ref) {
++            av_free(comp);
++            return AVERROR(ENOMEM);
++        }
++    }
++    comp->component     = ctx->component;
++    comp->pre_converter = ctx->pre_converter;
++
++    ctx->component_ref = av_buffer_create((uint8_t *)comp, sizeof(*comp),
++                                          amf_component_ref_free, NULL, 0);
++    if (!ctx->component_ref) {
++        av_buffer_unref(&comp->amf_device_ref);
++        av_free(comp);
++        return AVERROR(ENOMEM);
++    }
++
++    return 0;
++}
++
++static void amf_free_amfsurface(void *opaque, uint8_t *data)
++{
++    AMFSurfaceRef *ref = (AMFSurfaceRef *)opaque;
++
++    ref->surface->pVtbl->Release(ref->surface);
++    av_buffer_unref(&ref->component_ref);
++    av_free(ref);
++}
++
++static AVBufferRef *amf_create_surface_buf(AMFFilterContext *ctx, AMFSurface *surface,
++                                           uint8_t *data, size_t size)
++{
++    AMFSurfaceRef *sref;
++    AVBufferRef *buf;
++
++    if (amf_ensure_component_ref(ctx) < 0)
++        return NULL;
++
++    sref = av_mallocz(sizeof(*sref));
++    if (!sref)
++        return NULL;
++
++    sref->surface = surface;
++    if (ctx->component_ref) {
++        sref->component_ref = av_buffer_ref(ctx->component_ref);
++        if (!sref->component_ref) {
++            av_free(sref);
++            return NULL;
++        }
++    }
++
++    buf = av_buffer_create(data, size, amf_free_amfsurface, sref,
++                           AV_BUFFER_FLAG_READONLY);
++    if (!buf) {
++        av_buffer_unref(&sref->component_ref);
++        av_free(sref);
++        return NULL;
++    }
++
++    return buf;
++}
++
++void amf_filter_uninit(AVFilterContext *avctx)
++{
++    AMFFilterContext *ctx = avctx->priv;
++
++    amf_release_components(ctx);
+ 
+     if (ctx->pending) {
+         AVFrame *props;
+@@ -523,6 +634,7 @@ int amf_init_filter_config(AVFilterLink *outlink, enum AVPixelFormat *in_format)
+             return AVERROR(ENOMEM);
+     }
+ 
++    amf_release_components(ctx);
+     av_buffer_unref(&ctx->amf_device_ref);
+     av_buffer_unref(&ctx->hwframes_in_ref);
+     av_buffer_unref(&ctx->hwframes_out_ref);
+@@ -603,12 +715,6 @@ int amf_init_filter_config(AVFilterLink *outlink, enum AVPixelFormat *in_format)
+     return 0;
+ }
+ 
+-void amf_free_amfsurface(void *opaque, uint8_t *data)
+-{
+-    AMFSurface *surface = (AMFSurface*)data;
+-    surface->pVtbl->Release(surface);
+-}
+-
+ AVFrame *amf_amfsurface_to_avframe(AVFilterContext *avctx, AMFSurface* pSurface)
+ {
+     AVFrame *frame = av_frame_alloc();
+@@ -628,10 +734,9 @@ AVFrame *amf_amfsurface_to_avframe(AVFilterContext *avctx, AMFSurface* pSurface)
+                 goto fail;
+             }
+             frame->data[0] = (uint8_t *)pSurface;
+-            frame->buf[1] = av_buffer_create((uint8_t *)pSurface, sizeof(AMFSurface),
+-                                            amf_free_amfsurface,
+-                                            (void*)avctx,
+-                                            AV_BUFFER_FLAG_READONLY);
++            frame->buf[1] = amf_create_surface_buf(ctx, pSurface,
++                                                   (uint8_t *)pSurface,
++                                                   sizeof(AMFSurface));
+             if (!frame->buf[1])
+                 goto fail;
+         } else { // FIXME: add processing of other hw formats
+@@ -649,11 +754,9 @@ AVFrame *amf_amfsurface_to_avframe(AVFilterContext *avctx, AMFSurface* pSurface)
+                 frame->data[0] = plane0->pVtbl->GetNative(plane0);
+                 frame->data[1] = (uint8_t*)(intptr_t)0;
+ 
+-                frame->buf[0] = av_buffer_create(NULL,
+-                                        0,
+-                                        amf_free_amfsurface,
+-                                        pSurface,
+-                                        AV_BUFFER_FLAG_READONLY);
++                frame->buf[0] = amf_create_surface_buf(ctx, pSurface, NULL, 0);
++                if (!frame->buf[0])
++                    goto fail;
+             }
+             break;
+     #endif
+@@ -663,11 +766,9 @@ AVFrame *amf_amfsurface_to_avframe(AVFilterContext *avctx, AMFSurface* pSurface)
+                 AMFPlane *plane0 = pSurface->pVtbl->GetPlaneAt(pSurface, 0);
+                 frame->data[3] = plane0->pVtbl->GetNative(plane0);
+ 
+-                frame->buf[0] = av_buffer_create(NULL,
+-                                        0,
+-                                        amf_free_amfsurface,
+-                                        pSurface,
+-                                        AV_BUFFER_FLAG_READONLY);
++                frame->buf[0] = amf_create_surface_buf(ctx, pSurface, NULL, 0);
++                if (!frame->buf[0])
++                    goto fail;
+             }
+             break;
+     #endif
+diff --git a/libavfilter/vf_amf_common.h b/libavfilter/vf_amf_common.h
+index 9af3d2d..03e9a93 100644
+--- a/libavfilter/vf_amf_common.h
++++ b/libavfilter/vf_amf_common.h
+@@ -67,6 +67,7 @@ typedef struct AMFFilterContext {
+ 
+     AMFComponent        *component;
+     AMFComponent        *pre_converter;
++    AVBufferRef         *component_ref;
+     AVBufferRef         *amf_device_ref;
+ 
+     AVBufferRef         *hwframes_in_ref;
+@@ -83,7 +84,6 @@ void amf_filter_uninit(AVFilterContext *avctx);
+ enum AVPixelFormat amf_inlink_sw_format(AVFilterLink *inlink);
+ int amf_init_filter_config(AVFilterLink *outlink, enum AVPixelFormat *in_format);
+ int amf_copy_surface(AVFilterContext *avctx, const AVFrame *frame, AMFSurface* surface);
+-void amf_free_amfsurface(void *opaque, uint8_t *data);
+ AVFrame *amf_amfsurface_to_avframe(AVFilterContext *avctx, AMFSurface* pSurface);
+ int amf_avframe_to_amfsurface(AVFilterContext *avctx, const AVFrame *frame, AMFSurface** ppSurface);
+ int amf_setup_input_output_formats(AVFilterContext *avctx, const enum AVPixelFormat *input_pix_fmts);
