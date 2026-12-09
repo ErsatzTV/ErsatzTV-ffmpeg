@@ -1,0 +1,171 @@
+lavfi/vf_pad_cuda: add 10- and 16-bit YUV format support
+
+Upstream pad_cuda restricts supported_formats to 8-bit YUV formats and
+only instantiates uchar/uchar2 kernels, rejecting 10- and 16-bit CUDA
+surfaces such as p010, p016, and yuv420p10le with:
+
+  [pad_cuda] Unsupported input format.
+
+Add pad_ushort and pad_ushort2 kernel instantiations using the existing
+pad_impl template, widen parsed_color to uint16_t scaled by each
+component's bit depth and shift, and add CUDA's 10- and 16-bit YUV
+formats (plus 8-bit 4:2:2 formats that already fit the existing kernels)
+to supported_formats.
+
+diff --git a/libavfilter/vf_pad_cuda.c b/libavfilter/vf_pad_cuda.c
+index 13972c5..c4f8a21 100644
+--- a/libavfilter/vf_pad_cuda.c
++++ b/libavfilter/vf_pad_cuda.c
+@@ -45,10 +45,20 @@
+ 
+ static const enum AVPixelFormat supported_formats[] = {
+     AV_PIX_FMT_YUV420P,
++    AV_PIX_FMT_YUV422P,
+     AV_PIX_FMT_YUV444P,
+     AV_PIX_FMT_YUVA420P,
+     AV_PIX_FMT_YUVA444P,
+     AV_PIX_FMT_NV12,
++    AV_PIX_FMT_NV16,
++    AV_PIX_FMT_YUV420P10,
++    AV_PIX_FMT_YUV422P10,
++    AV_PIX_FMT_YUV444P10,
++    AV_PIX_FMT_YUV444P16,
++    AV_PIX_FMT_P010,
++    AV_PIX_FMT_P210,
++    AV_PIX_FMT_P016,
++    AV_PIX_FMT_P216,
+ };
+ 
+ typedef struct CUDAPadContext {
+@@ -66,7 +76,7 @@ typedef struct CUDAPadContext {
+     char *y_expr;   ///< y offset expression
+ 
+     uint8_t rgba_color[4];    ///< color for the padding area
+-    uint8_t parsed_color[4];
++    uint16_t parsed_color[4];
+     AVRational aspect;
+ 
+     int eval_mode;
+@@ -77,6 +87,8 @@ typedef struct CUDAPadContext {
+     CUmodule cu_module;
+     CUfunction cu_func_uchar;
+     CUfunction cu_func_uchar2;
++    CUfunction cu_func_ushort;
++    CUfunction cu_func_ushort2;
+ } CUDAPadContext;
+ 
+ static const char *const var_names[] = {
+@@ -324,8 +336,20 @@ static av_cold int cuda_pad_load_functions(AVFilterContext *ctx)
+     }
+ 
+     ret = CHECK_CU(cu->cuModuleGetFunction(&s->cu_func_uchar2, s->cu_module, "pad_uchar2"));
++    if (ret < 0) {
++        av_log(ctx, AV_LOG_ERROR, "Failed to load pad_uchar2\n");
++        goto end;
++    }
++
++    ret = CHECK_CU(cu->cuModuleGetFunction(&s->cu_func_ushort, s->cu_module, "pad_ushort"));
++    if (ret < 0) {
++        av_log(ctx, AV_LOG_ERROR, "Failed to load pad_ushort\n");
++        goto end;
++    }
++
++    ret = CHECK_CU(cu->cuModuleGetFunction(&s->cu_func_ushort2, s->cu_module, "pad_ushort2"));
+     if (ret < 0)
+-        av_log(ctx, AV_LOG_ERROR, "Failed to load pad_uv_cuda\n");
++        av_log(ctx, AV_LOG_ERROR, "Failed to load pad_ushort2\n");
+ 
+ end:
+     CHECK_CU(cu->cuCtxPopCurrent(&dummy_cu_ctx));
+@@ -372,10 +396,17 @@ static int cuda_pad_config_props(AVFilterLink *outlink)
+         return AVERROR(EINVAL);
+     }
+ 
+-    s->parsed_color[0] = RGB_TO_Y_BT709(s->rgba_color[0], s->rgba_color[1], s->rgba_color[2]);
+-    s->parsed_color[1] = RGB_TO_U_BT709(s->rgba_color[0], s->rgba_color[1], s->rgba_color[2], 0);
+-    s->parsed_color[2] = RGB_TO_V_BT709(s->rgba_color[0], s->rgba_color[1], s->rgba_color[2], 0);
+-    s->parsed_color[3] = s->rgba_color[3];
++    const AVPixFmtDescriptor *pixdesc = av_pix_fmt_desc_get(in_frames_ctx->sw_format);
++    uint8_t yuva[4] = {
++        RGB_TO_Y_BT709(s->rgba_color[0], s->rgba_color[1], s->rgba_color[2]),
++        RGB_TO_U_BT709(s->rgba_color[0], s->rgba_color[1], s->rgba_color[2], 0),
++        RGB_TO_V_BT709(s->rgba_color[0], s->rgba_color[1], s->rgba_color[2], 0),
++        s->rgba_color[3],
++    };
++    for (int i = 0; i < pixdesc->nb_components; i++) {
++        const AVComponentDescriptor *comp = &pixdesc->comp[i];
++        s->parsed_color[i] = (uint16_t)yuva[i] << (comp->depth - 8 + comp->shift);
++    }
+ 
+     ret = cuda_pad_alloc_out_frames_ctx(ctx, &s->frames_ctx, s->w, s->h);
+     if (ret < 0)
+@@ -446,18 +477,38 @@ static int cuda_pad_pad(AVFilterContext *ctx, AVFrame *out, const AVFrame *in)
+         CUdeviceptr d_src = (CUdeviceptr)in->data[plane];
+ 
+         CUfunction cuda_func;
++        uint8_t fill_u8;
++        uint8_t fill_u8_2[2];
++        uint16_t fill_u16;
++        uint16_t fill_u16_2[2];
++        void *fill_arg;
+ 
+-        if (cur_comp->step == 1 && cur_comp->depth == 8)
++        if (cur_comp->step == 1 && cur_comp->depth == 8) {
+             cuda_func = s->cu_func_uchar;
+-        else if(cur_comp->step == 2 && cur_comp->depth == 8)
++            fill_u8 = s->parsed_color[plane];
++            fill_arg = &fill_u8;
++        } else if (cur_comp->step == 2 && cur_comp->depth == 8) {
+             cuda_func = s->cu_func_uchar2;
+-        else
++            fill_u8_2[0] = s->parsed_color[1];
++            fill_u8_2[1] = s->parsed_color[2];
++            fill_arg = fill_u8_2;
++        } else if (cur_comp->step == 2 && cur_comp->depth > 8) {
++            cuda_func = s->cu_func_ushort;
++            fill_u16 = s->parsed_color[plane];
++            fill_arg = &fill_u16;
++        } else if (cur_comp->step == 4 && cur_comp->depth > 8) {
++            cuda_func = s->cu_func_ushort2;
++            fill_u16_2[0] = s->parsed_color[1];
++            fill_u16_2[1] = s->parsed_color[2];
++            fill_arg = fill_u16_2;
++        } else {
+             return AVERROR_BUG;
++        }
+ 
+         void *kernel_args[] = {
+             &d_dst, &dst_linesize, &dst_w, &dst_h,
+             &d_src, &src_linesize, &src_w, &src_h,
+-            &x_plane_offset, &y_plane_offset, &s->parsed_color[plane]
++            &x_plane_offset, &y_plane_offset, fill_arg
+         };
+ 
+         unsigned int grid_x = DIV_UP(dst_w, BLOCK_X);
+diff --git a/libavfilter/vf_pad_cuda.cu b/libavfilter/vf_pad_cuda.cu
+index 0854a42..9a1e317 100644
+--- a/libavfilter/vf_pad_cuda.cu
++++ b/libavfilter/vf_pad_cuda.cu
+@@ -58,4 +58,22 @@ __global__ void pad_uchar2(uchar2* dst, int dst_pitch, int dst_w, int dst_h,
+                      roi_x, roi_y, fill_val);
+ }
+ 
++__global__ void pad_ushort(unsigned short* dst, int dst_pitch, int dst_w, int dst_h,
++                           const unsigned short* src, int src_pitch, int src_w, int src_h,
++                           int roi_x, int roi_y, unsigned short fill_val)
++{
++    pad_impl<unsigned short>(dst, dst_pitch, dst_w, dst_h,
++                             src, src_pitch, src_w, src_h,
++                             roi_x, roi_y, fill_val);
++}
++
++__global__ void pad_ushort2(ushort2* dst, int dst_pitch, int dst_w, int dst_h,
++                            const ushort2* src, int src_pitch, int src_w, int src_h,
++                            int roi_x, int roi_y, ushort2 fill_val)
++{
++    pad_impl<ushort2>(dst, dst_pitch, dst_w, dst_h,
++                      src, src_pitch, src_w, src_h,
++                      roi_x, roi_y, fill_val);
++}
++
+ }
