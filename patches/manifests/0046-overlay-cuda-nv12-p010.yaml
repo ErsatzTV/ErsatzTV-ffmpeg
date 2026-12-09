@@ -1,0 +1,63 @@
+id: overlay-cuda-nv12-p010
+patch: 0046-lavfi-vf_overlay_cuda-add-nv12-p010-p016-support.patch
+based_on: n9.1
+author: jellyfin-ffmpeg
+status: carried
+upstream:
+  issue: null
+  # Upstream n9.1 vf_overlay_cuda.{c,cu} only supports nv12+nv12 and
+  # yuv420p+(yuv420p|yuva420p), with no 10/16-bit main support.
+  commits: []
+  source: https://github.com/jellyfin/jellyfin-ffmpeg
+  tracks: debian/patches/0031-add-10bit-support-for-cuda-overlay.patch (e965dc63b4642af56f1d48b0a8b5d5f103440bfa)
+dependencies: []              # only patch to touch vf_overlay_cuda.{c,cu}; applies cleanly on n9.1
+platforms:
+  - linux-cuda
+  - windows-cuda
+reproducer: tests/overlay-cuda-nv12-p010.sh
+samples: []                   # synthetic lavfi inputs
+failure_without_patch:
+  - "[overlay_cuda] Can't overlay yuva420p on nv12"
+  - "[overlay_cuda] Unsupported main input format: p010le"
+  - "[overlay_cuda] Unsupported main input format: p016le"
+  - "FAIL: alpha-option - overlay_cuda does not expose alpha_format; 0046 is missing"
+  - "FAIL: nv12 - overlay_cuda rejected nv12+yuva420p (rc=234); 0046 is missing"
+  - "FAIL: p010 - overlay_cuda rejected p010le+yuva420p (rc=218); 0046 is missing"
+  - "FAIL: p016 - overlay_cuda rejected p016le+yuva420p (rc=218); 0046 is missing"
+success_with_patch:
+  - "PASS: alpha-option - overlay_cuda exposes alpha_format option"
+  - "PASS: nv12 - overlay_cuda nv12+yuva420p SSIM All=1.000000 (>= 0.999)"
+  - "PASS: p010 - overlay_cuda p010le+yuva420p SSIM All=1.000000 (>= 0.999)"
+  - "PASS: p016 - overlay_cuda p016le+yuva420p produced 24 frames"
+notes:
+  - "MECHANISM: upstream overlay_cuda limits supported_main_formats to nv12 and
+     yuv420p, and formats_match() rejects yuva420p overlays on nv12. The CUDA
+     kernel only handles 8-bit unsigned char planes with unit x-stride. Patch
+     0046 templates the kernel over unsigned char and unsigned short
+     (Overlay_Cuda_uchar / Overlay_Cuda_ushort), adds x-stride/offset handling
+     for semi-planar UV planes and bit-depth shifting for p010/p016 mains, and
+     adds the alpha_format option (straight/premultiplied)."
+  - "FEATURE DETECTION: ErsatzTV detects this feature by probing
+     `ffmpeg -h filter=overlay_cuda` for the `alpha_format` option. Without it,
+     ErsatzTV keeps converting 8-bit nv12 mains to yuv420p and falling back to
+     software overlay for 10-bit content."
+  - "SCOPE: overlay_cuda does not convert color range when blending; callers
+     still need to pin limited range on the overlay before uploading to CUDA."
+last_verified:
+  version: n9.1
+  date: 2026-12-09
+  builds:
+    without_patch: n9.1-etv.1                 # main 426fe0b6
+    with_patch:
+      - n9.1-etv.dev.426fe0b6 + 0046          # local linux64 build
+      - n9.1-etv.dev.b9dc4344                 # CI run 48366365535 (PR #121), win64
+  how: >-
+    Reproducer on NixOS 26.05, Quadro P620, NVIDIA driver 580.178.04 (linux64)
+    and Windows 11 Pro, Quadro P620, NVIDIA driver 582.78 (win64):
+    without_patch fails all 4 cases (exit 1), with_patch passes all 4 cases
+    (exit 0, SSIM All=1.000000 on nv12 and p010). ErsatzTV next's ffpipeline
+    CUDA tests pass with the patched builds: 109/109 watermark tests on Linux
+    and the full suite (624/624 fixture tests plus external_media) on Windows
+    11 Pro. Software FATE was not run because vf_overlay_cuda is a CUDA-only
+    filter not exercised by software FATE.
+remove_when: "Upstream overlay_cuda accepts yuva420p overlays on nv12, p010 and p016 main surfaces"
