@@ -13,7 +13,7 @@ upstream:
 dependencies: []              # only patch to touch vf_overlay_cuda.{c,cu}; applies cleanly on n9.1
 platforms:
   - linux-cuda
-  - windows-cuda              # not yet verified on Windows
+  - windows-cuda
 reproducer: tests/overlay-cuda-nv12-p010.sh
 samples: []                   # synthetic lavfi inputs
 failure_without_patch:
@@ -48,13 +48,16 @@ last_verified:
   date: 2026-12-09
   builds:
     without_patch: n9.1-etv.1                 # main 426fe0b6
-    with_patch: n9.1-etv.dev.426fe0b6 + 0046  # local linux64 build
+    with_patch:
+      - n9.1-etv.dev.426fe0b6 + 0046          # local linux64 build
+      - n9.1-etv.dev.b9dc4344                 # CI run 48366365535 (PR #121), win64
   how: >-
-    Reproducer on NixOS 26.05, Quadro P620, NVIDIA driver 580.178.04:
+    Reproducer on NixOS 26.05, Quadro P620, NVIDIA driver 580.178.04 (linux64)
+    and Windows 11 Pro, Quadro P620, NVIDIA driver 582.78 (win64):
     without_patch fails all 4 cases (exit 1), with_patch passes all 4 cases
     (exit 0, SSIM All=1.000000 on nv12 and p010). ErsatzTV next's ffpipeline
-    CUDA watermark tests (109/109, including watermark_prescaled_matches_full_size
-    and 10-bit tonemap_hdr_watermark) pass with the patched build on the same
-    GPU. Windows CUDA was not tested yet; software FATE was not run because
-    vf_overlay_cuda is a CUDA-only filter not exercised by software FATE.
+    CUDA tests pass with the patched builds: 109/109 watermark tests on Linux
+    and the full suite (624/624 fixture tests plus external_media) on Windows
+    11 Pro. Software FATE was not run because vf_overlay_cuda is a CUDA-only
+    filter not exercised by software FATE.
 remove_when: "Upstream overlay_cuda accepts yuva420p overlays on nv12, p010 and p016 main surfaces"
