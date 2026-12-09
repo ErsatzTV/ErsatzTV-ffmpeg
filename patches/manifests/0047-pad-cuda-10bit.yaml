@@ -1,0 +1,60 @@
+id: pad-cuda-10bit
+patch: 0047-lavfi-vf_pad_cuda-add-10-and-16-bit-format-support.patch
+based_on: n9.1
+status: local
+upstream:
+  issue: null
+  # Upstream n9.1 vf_pad_cuda.{c,cu} only supports 8-bit YUV formats
+  # (yuv420p, yuv444p, yuva420p, yuva444p, nv12).
+  commits: []
+dependencies: []              # only patch to touch vf_pad_cuda.{c,cu}; applies cleanly on n9.1
+platforms:
+  - linux-cuda
+  - windows-cuda
+reproducer: tests/pad-cuda-10bit.sh
+samples: []                   # synthetic lavfi inputs
+failure_without_patch:
+  - "[pad_cuda] Unsupported input format."
+  - "FAIL: p010 - pad_cuda rejected p010le (rc=234); 0047 is missing"
+  - "FAIL: p016 - pad_cuda rejected p016le (rc=234); 0047 is missing"
+  - "FAIL: yuv420p10 - pad_cuda rejected yuv420p10le (rc=234); 0047 is missing"
+  - "FAIL: p010-color - pad_cuda rejected p010le (rc=234); 0047 is missing"
+success_with_patch:
+  - "PASS: nv12 - pad_cuda nv12 (black) SSIM All=1.000000 (>= 0.999)"
+  - "PASS: p010 - pad_cuda p010le (black) SSIM All=0.999997 (>= 0.999)"
+  - "PASS: p016 - pad_cuda p016le (black) SSIM All=0.999994 (>= 0.999)"
+  - "PASS: yuv420p10 - pad_cuda yuv420p10le (black) SSIM All=0.999997 (>= 0.999)"
+  - "PASS: p010-color - pad_cuda p010le (red) SSIM All=0.999985 (>= 0.99)"
+notes:
+  - "MECHANISM: upstream pad_cuda limits supported_formats to 8-bit YUV
+     formats, stores parsed_color as uint8_t[4], and only instantiates
+     pad_uchar and pad_uchar2 kernels. Patch 0047 instantiates pad_ushort and
+     pad_ushort2 from the existing pad_impl template, widens parsed_color to
+     uint16_t scaled by (comp->depth - 8 + comp->shift), dispatches by
+     component step and depth, and adds CUDA's 10- and 16-bit YUV formats
+     (plus 8-bit 4:2:2 formats that already fit the existing kernels)."
+  - "FEATURE DETECTION: no new option is exposed on pad_cuda; ErsatzTV assumes
+     this patch is present in its pinned ErsatzTV-ffmpeg build."
+  - "SCOPE: keeps upstream's RGB_TO_Y_BT709 limited-range fill color
+     conversion scaled to the component bit depth and shift."
+last_verified:
+  version: n9.1
+  date: 2026-12-09
+  builds:
+    without_patch: n9.1-etv.dev.5039be94
+    with_patch:
+      - n9.1-etv.dev.5039be94 + 0047              # local linux64 build
+      - n9.1-etv.dev.67a877af                     # CI run 48417117559, linux64 and win64
+  how: >-
+    Reproducer on NixOS 26.05, Quadro P620, NVIDIA driver 580.178.04 (linux64):
+    without_patch passes nv12 and fails p010, p016, yuv420p10, and p010-color
+    (exit 1); with_patch passes all 5 cases (exit 0, SSIM >= 0.999985), plus
+    smoke checks on nv16, yuv422p, yuv422p10le, yuv444p10le, yuv444p16le,
+    p210le, p216le, and an end-to-end 10-bit p010 scale_cuda + pad_cuda +
+    overlay_cuda + hevc_nvenc pipeline. ErsatzTV next's ffpipeline CUDA suite
+    passes with CI run 48417117559 on both Linux (NixOS 26.05, Quadro P620,
+    NVIDIA 580.178.04) and Windows 11 Pro (Quadro P620, NVIDIA 582.78):
+    624/624 committed fixture tests plus 32/32 external_media tests on each
+    platform. Software FATE was not run because vf_pad_cuda is a CUDA-only
+    filter not exercised by software FATE.
+remove_when: "Upstream pad_cuda supports 10- and 16-bit YUV formats (p010, p016, yuv420p10)"
