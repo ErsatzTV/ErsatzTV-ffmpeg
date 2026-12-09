@@ -10,7 +10,7 @@ upstream:
 dependencies: []              # only patch to touch vf_pad_cuda.{c,cu}; applies cleanly on n9.1
 platforms:
   - linux-cuda
-  - windows-cuda              # not tested yet; shares the same CUDA C/PTX code
+  - windows-cuda
 reproducer: tests/pad-cuda-10bit.sh
 samples: []                   # synthetic lavfi inputs
 failure_without_patch:
@@ -42,14 +42,19 @@ last_verified:
   date: 2026-12-09
   builds:
     without_patch: n9.1-etv.dev.5039be94
-    with_patch: n9.1-etv.dev.5039be94 + 0047      # local linux64 build
+    with_patch:
+      - n9.1-etv.dev.5039be94 + 0047              # local linux64 build
+      - n9.1-etv.dev.67a877af                     # CI run 48417117559, linux64 and win64
   how: >-
     Reproducer on NixOS 26.05, Quadro P620, NVIDIA driver 580.178.04 (linux64):
     without_patch passes nv12 and fails p010, p016, yuv420p10, and p010-color
     (exit 1); with_patch passes all 5 cases (exit 0, SSIM >= 0.999985), plus
     smoke checks on nv16, yuv422p, yuv422p10le, yuv444p10le, yuv444p16le,
     p210le, p216le, and an end-to-end 10-bit p010 scale_cuda + pad_cuda +
-    overlay_cuda + hevc_nvenc pipeline. Windows CUDA was not tested yet.
-    Software FATE was not run because vf_pad_cuda is a CUDA-only filter not
-    exercised by software FATE.
+    overlay_cuda + hevc_nvenc pipeline. ErsatzTV next's ffpipeline CUDA suite
+    passes with CI run 48417117559 on both Linux (NixOS 26.05, Quadro P620,
+    NVIDIA 580.178.04) and Windows 11 Pro (Quadro P620, NVIDIA 582.78):
+    624/624 committed fixture tests plus 32/32 external_media tests on each
+    platform. Software FATE was not run because vf_pad_cuda is a CUDA-only
+    filter not exercised by software FATE.
 remove_when: "Upstream pad_cuda supports 10- and 16-bit YUV formats (p010, p016, yuv420p10)"
