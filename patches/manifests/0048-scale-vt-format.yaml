@@ -1,0 +1,67 @@
+id: scale-vt-format
+patch: 0048-lavfi-vf_scale_vt-add-format-option.patch
+based_on: n9.1
+author: jellyfin-ffmpeg
+status: carried
+upstream:
+  issue: null
+  # Upstream n9.1 vf_scale_vt.c always copies hw_frame_ctx_in->sw_format to the
+  # output frames context and exposes no format option.
+  commits: []
+  source: https://github.com/jellyfin/jellyfin-ffmpeg
+  tracks: debian/patches/0043-add-format-option-to-vt-scale-filter.patch (e965dc63b4642af56f1d48b0a8b5d5f103440bfa)
+dependencies: []              # only patch to touch vf_scale_vt.c; applies cleanly on n9.1
+platforms:
+  - macos-videotoolbox        # tested on arm64 (Apple M1) and x86_64 (Intel Core i7-8850H)
+reproducer: tests/scale-vt-format.sh
+samples: []                   # synthetic lavfi inputs
+failure_without_patch:
+  - "Error applying option 'format' to filter 'scale_vt': Option not found"
+  - "FAIL: format-option - scale_vt does not expose format option; 0048 is missing"
+  - "FAIL: p010-to-nv12 - scale_vt=format=nv12 failed (rc=8); 0048 is missing"
+  - "FAIL: nv12-to-p010 - scale_vt=format=p010le failed (rc=8); 0048 is missing"
+  - "FAIL: scale-p010-to-nv12 - scale_vt=w=160:h=120:format=nv12 failed (rc=8); 0048 is missing"
+  - "FAIL: unsupported-format - expected Unsupported output format error (rc=8); 0048 is missing"
+success_with_patch:
+  - "PASS: format-option - scale_vt exposes format option"
+  - "PASS: p010-to-nv12 - scale_vt=format=nv12 SSIM All=1.000000 (>= 0.99)"
+  - "PASS: nv12-to-p010 - scale_vt=format=p010le SSIM All=0.999995 (>= 0.99)"
+  - "PASS: scale-p010-to-nv12 - scale_vt=w=160:h=120:format=nv12 SSIM All=0.960343 (>= 0.95)"
+  - "PASS: default-passthrough - scale_vt=w=160:h=120 SSIM All=0.960485 (>= 0.95)"
+  - "PASS: unsupported-format - scale_vt rejected yuv420p with Unsupported output format"
+notes:
+  - "MECHANISM: upstream scale_vt unconditionally sets hw_frame_ctx_out->sw_format
+     from hw_frame_ctx_in->sw_format and has no format option, even though
+     VTPixelTransferSessionTransferImage converts between CVPixelBuffer formats
+     in hardware. Patch 0048 adds an AV_OPT_TYPE_PIXEL_FMT format option
+     (default none, preserving input sw_format) accepting nv12 and p010, sets
+     hw_frame_ctx_out->sw_format to the chosen format, and strips mastering
+     display and CLL side data when converting away from BT.2020/PQ."
+  - "FEATURE DETECTION: ErsatzTV detects this feature by probing
+     `ffmpeg -h filter=scale_vt` for the `format` option. Without it, ErsatzTV
+     cannot convert pixel formats on VideoToolbox surfaces and falls back to
+     software conversion."
+  - "SCOPE: only nv12 and p010 are accepted for the format option; omitting
+     format keeps the input sw_format unchanged."
+last_verified:
+  version: n9.1
+  date: 2026-12-10
+  builds:
+    without_patch: n9.1-etv.dev.5557f5a5
+    with_patch:
+      - n9.1-etv.dev.5557f5a5 + 0048           # local macosarm64 and macos64 builds
+      - n9.1-etv.dev.aa3628d4                  # CI run 48591131765, macosarm64 and macos64
+  how: >-
+    Reproducer on Apple M1 (arm64, macOS 27.0.1) and Intel Core i7-8850H
+    (x86_64, macOS 15.8.3): without_patch passes default-passthrough and fails
+    all 5 format cases on both (exit 1); with_patch passes all 6 cases on both
+    (exit 0; arm64 SSIM All=1.000000 for p010->nv12 and 0.999995 for
+    nv12->p010; x86_64 SSIM All=0.999968 for p010->nv12 and 0.999992 for
+    nv12->p010), plus end-to-end p010le -> scale_vt=format=nv12 ->
+    h264_videotoolbox and nv12 -> scale_vt=format=p010le -> hevc_videotoolbox
+    (main10) smoke checks. ErsatzTV next's ffpipeline VideoToolbox suite passes
+    with CI run 48591131765 on both Apple M1 (arm64, macOS 27.0.1) and Intel
+    Core i7-8850H (x86_64, macOS 15.8.3): 624/624 committed fixture tests plus
+    external_media on each platform. Software FATE was not run because
+    vf_scale_vt is a VideoToolbox-only filter not exercised by software FATE.
+remove_when: "Upstream scale_vt adds a format option supporting nv12 and p010"
