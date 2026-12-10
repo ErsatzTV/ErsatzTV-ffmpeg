@@ -50,6 +50,7 @@ last_verified:
     without_patch: n9.1-etv.dev.5557f5a5
     with_patch:
       - n9.1-etv.dev.5557f5a5 + 0048           # local macosarm64 and macos64 builds
+      - n9.1-etv.dev.aa3628d4                  # CI run 48591131765, macosarm64 and macos64
   how: >-
     Reproducer on Apple M1 (arm64, macOS 27.0.1) and Intel Core i7-8850H
     (x86_64, macOS 15.8.3): without_patch passes default-passthrough and fails
@@ -58,6 +59,9 @@ last_verified:
     nv12->p010; x86_64 SSIM All=0.999968 for p010->nv12 and 0.999992 for
     nv12->p010), plus end-to-end p010le -> scale_vt=format=nv12 ->
     h264_videotoolbox and nv12 -> scale_vt=format=p010le -> hevc_videotoolbox
-    (main10) smoke checks. Software FATE was not run because vf_scale_vt is a
-    VideoToolbox-only filter not exercised by software FATE.
+    (main10) smoke checks. ErsatzTV next's ffpipeline VideoToolbox suite passes
+    with CI run 48591131765 on both Apple M1 (arm64, macOS 27.0.1) and Intel
+    Core i7-8850H (x86_64, macOS 15.8.3): 624/624 committed fixture tests plus
+    external_media on each platform. Software FATE was not run because
+    vf_scale_vt is a VideoToolbox-only filter not exercised by software FATE.
 remove_when: "Upstream scale_vt adds a format option supporting nv12 and p010"
