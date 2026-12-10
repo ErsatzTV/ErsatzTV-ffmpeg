@@ -1,0 +1,699 @@
+Add pad_videotoolbox hardware video filter using Metal compute shaders.
+
+Upstream FFmpeg has no VideoToolbox pad filter, so padding VideoToolbox
+frames (for example letterboxing or pillarboxing) requires downloading to
+system memory, running the software pad filter, and re-uploading.
+
+This adds pad_videotoolbox with standard pad options (w/width, h/height,
+x, y, color, aspect) supporting 8- and 10-bit planar and semi-planar YUV
+VideoToolbox surfaces (nv12, p010, yuv420p, nv16, p210, nv24, p410). Each
+plane is mapped via CVMetalTextureCache and processed in a single Metal
+command buffer per frame, converting the border color with BT.709 limited-
+or full-range coefficients scaled to the plane's bit depth and shift.
+
+diff --git a/configure b/configure
+--- a/configure
++++ b/configure
+@@ -4258,6 +4258,7 @@
+ xstack_qsv_filter_deps="libmfx"
+ xstack_qsv_filter_select="qsvvpp"
+ pad_vaapi_filter_deps="vaapi_1"
++pad_videotoolbox_filter_deps="metal corevideo videotoolbox"
+ drawbox_vaapi_filter_deps="vaapi_1"
+ whisper_filter_deps="whisper"
+ 
+diff --git a/libavfilter/Makefile b/libavfilter/Makefile
+--- a/libavfilter/Makefile
++++ b/libavfilter/Makefile
+@@ -603,6 +603,9 @@
+ OBJS-$(CONFIG_VSTACK_QSV_FILTER)             += vf_stack_qsv.o framesync.o
+ OBJS-$(CONFIG_XSTACK_QSV_FILTER)             += vf_stack_qsv.o framesync.o
+ OBJS-$(CONFIG_PAD_VAAPI_FILTER)              += vf_pad_vaapi.o vaapi_vpp.o
++OBJS-$(CONFIG_PAD_VIDEOTOOLBOX_FILTER)       += vf_pad_videotoolbox.o \
++                                                metal/vf_pad_videotoolbox.metallib.o \
++                                                metal/utils.o
+ OBJS-$(CONFIG_DRAWBOX_VAAPI_FILTER)          += vf_drawbox_vaapi.o vaapi_vpp.o
+ 
+ OBJS-$(CONFIG_ALLRGB_FILTER)                 += vsrc_testsrc.o
+diff --git a/libavfilter/allfilters.c b/libavfilter/allfilters.c
+--- a/libavfilter/allfilters.c
++++ b/libavfilter/allfilters.c
+@@ -564,6 +564,7 @@
+ extern const FFFilter ff_vf_vstack_qsv;
+ extern const FFFilter ff_vf_xstack_qsv;
+ extern const FFFilter ff_vf_pad_vaapi;
++extern const FFFilter ff_vf_pad_videotoolbox;
+ extern const FFFilter ff_vf_drawbox_vaapi;
+ 
+ extern const FFFilter ff_vsrc_allrgb;
+diff --git a/libavfilter/metal/vf_pad_videotoolbox.metal b/libavfilter/metal/vf_pad_videotoolbox.metal
+new file mode 100644
+--- /dev/null
++++ b/libavfilter/metal/vf_pad_videotoolbox.metal
+@@ -0,0 +1,44 @@
++/*
++ * This file is part of FFmpeg.
++ *
++ * FFmpeg is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * FFmpeg is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with FFmpeg; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
++ */
++
++#include <metal_stdlib>
++using namespace metal;
++
++struct PadParams {
++    int2 offset;
++    int2 src_size;
++    float4 fill_color;
++};
++
++kernel void pad(
++    texture2d<float, access::write> dst [[texture(0)]],
++    texture2d<float, access::read>  src [[texture(1)]],
++    constant PadParams &params          [[buffer(0)]],
++    uint2 gid                           [[thread_position_in_grid]])
++{
++    if (gid.x >= dst.get_width() || gid.y >= dst.get_height())
++        return;
++
++    int2 src_pos = int2(gid) - params.offset;
++    if (src_pos.x >= 0 && src_pos.x < params.src_size.x &&
++        src_pos.y >= 0 && src_pos.y < params.src_size.y) {
++        dst.write(src.read(uint2(src_pos)), gid);
++    } else {
++        dst.write(params.fill_color, gid);
++    }
++}
+diff --git a/libavfilter/vf_pad_videotoolbox.m b/libavfilter/vf_pad_videotoolbox.m
+new file mode 100644
+--- /dev/null
++++ b/libavfilter/vf_pad_videotoolbox.m
+@@ -0,0 +1,597 @@
++/*
++ * This file is part of FFmpeg.
++ *
++ * FFmpeg is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * FFmpeg is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with FFmpeg; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
++ */
++
++#include <float.h>
++
++#include "filters.h"
++#include "metal/utils.h"
++#include "video.h"
++
++#include "libavutil/colorspace.h"
++#include "libavutil/common.h"
++#include "libavutil/eval.h"
++#include "libavutil/hwcontext.h"
++#include "libavutil/hwcontext_videotoolbox.h"
++#include "libavutil/objc.h"
++#include "libavutil/opt.h"
++#include "libavutil/pixdesc.h"
++
++#include <simd/simd.h>
++
++extern char ff_vf_pad_videotoolbox_metallib_data[];
++extern unsigned int ff_vf_pad_videotoolbox_metallib_len;
++
++static const char *const var_names[] = {
++    "in_w",  "iw",
++    "in_h",  "ih",
++    "out_w", "ow",
++    "out_h", "oh",
++    "x",
++    "y",
++    "a",
++    "sar",
++    "dar",
++    "hsub",
++    "vsub",
++    NULL
++};
++
++enum {
++    VAR_IN_W,
++    VAR_IW,
++    VAR_IN_H,
++    VAR_IH,
++    VAR_OUT_W,
++    VAR_OW,
++    VAR_OUT_H,
++    VAR_OH,
++    VAR_X,
++    VAR_Y,
++    VAR_A,
++    VAR_SAR,
++    VAR_DAR,
++    VAR_HSUB,
++    VAR_VSUB,
++    VARS_NB
++};
++
++static const enum AVPixelFormat supported_formats[] = {
++    AV_PIX_FMT_NV12,
++    AV_PIX_FMT_P010,
++    AV_PIX_FMT_YUV420P,
++    AV_PIX_FMT_NV16,
++    AV_PIX_FMT_P210,
++    AV_PIX_FMT_NV24,
++    AV_PIX_FMT_P410,
++    AV_PIX_FMT_NONE,
++};
++
++struct mtlPadParams {
++    simd_int2 offset;
++    simd_int2 src_size;
++    simd_float4 fill_color;
++};
++
++typedef struct PadVTContext {
++    const AVClass *class;
++
++    char *w_expr;
++    char *h_expr;
++    char *x_expr;
++    char *y_expr;
++    uint8_t rgba_color[4];
++    AVRational aspect;
++
++    int w, h;
++    int x, y;
++    enum AVPixelFormat sw_format;
++    const AVPixFmtDescriptor *desc;
++
++    id mtl_device;
++    id mtl_library;
++    id mtl_queue;
++    id mtl_pipeline;
++    id mtl_function;
++
++    CVMetalTextureCacheRef texture_cache;
++} PadVTContext;
++
++static int format_is_supported(enum AVPixelFormat fmt)
++{
++    for (int i = 0; supported_formats[i] != AV_PIX_FMT_NONE; i++)
++        if (supported_formats[i] == fmt)
++            return 1;
++    return 0;
++}
++
++static av_cold void do_uninit(AVFilterContext *ctx) API_AVAILABLE(macos(10.11), ios(8.0))
++{
++    PadVTContext *s = ctx->priv;
++
++    ff_objc_release(&s->mtl_function);
++    ff_objc_release(&s->mtl_pipeline);
++    ff_objc_release(&s->mtl_queue);
++    ff_objc_release(&s->mtl_library);
++    ff_objc_release(&s->mtl_device);
++
++    if (s->texture_cache) {
++        CFRelease(s->texture_cache);
++        s->texture_cache = NULL;
++    }
++}
++
++static av_cold void pad_vt_uninit(AVFilterContext *ctx)
++{
++    if (@available(macOS 10.11, iOS 8.0, *)) {
++        do_uninit(ctx);
++    }
++}
++
++static av_cold int do_init(AVFilterContext *ctx) API_AVAILABLE(macos(10.11), ios(8.0))
++{
++    PadVTContext *s = ctx->priv;
++    NSError *err = nil;
++    CVReturn ret;
++
++    s->mtl_device = MTLCreateSystemDefaultDevice();
++    if (!s->mtl_device) {
++        av_log(ctx, AV_LOG_ERROR, "Unable to find Metal device\n");
++        goto fail;
++    }
++
++    dispatch_data_t lib_data = dispatch_data_create(
++        ff_vf_pad_videotoolbox_metallib_data,
++        ff_vf_pad_videotoolbox_metallib_len,
++        nil,
++        nil);
++    s->mtl_library = [s->mtl_device newLibraryWithData:lib_data error:&err];
++    dispatch_release(lib_data);
++    lib_data = nil;
++    if (err) {
++        av_log(ctx, AV_LOG_ERROR, "Failed to load Metal library: %s\n",
++               err.description.UTF8String);
++        goto fail;
++    }
++
++    s->mtl_function = [s->mtl_library newFunctionWithName:@"pad"];
++    if (!s->mtl_function) {
++        av_log(ctx, AV_LOG_ERROR, "Failed to create Metal function\n");
++        goto fail;
++    }
++
++    s->mtl_queue = [s->mtl_device newCommandQueue];
++    if (!s->mtl_queue) {
++        av_log(ctx, AV_LOG_ERROR, "Failed to create Metal command queue\n");
++        goto fail;
++    }
++
++    s->mtl_pipeline = [s->mtl_device
++        newComputePipelineStateWithFunction:s->mtl_function
++        error:&err];
++    if (err) {
++        av_log(ctx, AV_LOG_ERROR, "Failed to create Metal compute pipeline: %s\n",
++               err.description.UTF8String);
++        goto fail;
++    }
++
++    ret = CVMetalTextureCacheCreate(
++        NULL,
++        NULL,
++        s->mtl_device,
++        NULL,
++        &s->texture_cache);
++    if (ret != kCVReturnSuccess) {
++        av_log(ctx, AV_LOG_ERROR, "Failed to create CVMetalTextureCache: %d\n", ret);
++        goto fail;
++    }
++
++    return 0;
++fail:
++    do_uninit(ctx);
++    return AVERROR_EXTERNAL;
++}
++
++static av_cold int pad_vt_init(AVFilterContext *ctx)
++{
++    if (@available(macOS 10.11, iOS 8.0, *)) {
++        return do_init(ctx);
++    } else {
++        av_log(ctx, AV_LOG_ERROR, "Metal is not available on this OS version\n");
++        return AVERROR(ENOSYS);
++    }
++}
++
++static int eval_expr(AVFilterContext *ctx)
++{
++    PadVTContext *s = ctx->priv;
++    AVFilterLink *inlink = ctx->inputs[0];
++    const AVPixFmtDescriptor *desc = s->desc;
++    double var_values[VARS_NB], res;
++    const char *expr;
++    int ret;
++
++    var_values[VAR_IN_W]  = var_values[VAR_IW] = inlink->w;
++    var_values[VAR_IN_H]  = var_values[VAR_IH] = inlink->h;
++    var_values[VAR_OUT_W] = var_values[VAR_OW] = NAN;
++    var_values[VAR_OUT_H] = var_values[VAR_OH] = NAN;
++    var_values[VAR_A]     = (double)inlink->w / inlink->h;
++    var_values[VAR_SAR]   = inlink->sample_aspect_ratio.num ?
++                            (double)inlink->sample_aspect_ratio.num /
++                            inlink->sample_aspect_ratio.den : 1.0;
++    var_values[VAR_DAR]   = var_values[VAR_A] * var_values[VAR_SAR];
++    var_values[VAR_HSUB]  = 1 << desc->log2_chroma_w;
++    var_values[VAR_VSUB]  = 1 << desc->log2_chroma_h;
++
++    ret = av_expr_parse_and_eval(&res, (expr = s->w_expr), var_names, var_values,
++                                 NULL, NULL, NULL, NULL, NULL, 0, ctx);
++    if (ret < 0)
++        goto fail;
++    s->w = (int)res;
++    if (s->w < 0) {
++        av_log(ctx, AV_LOG_ERROR, "Width expression is negative.\n");
++        return AVERROR(EINVAL);
++    }
++    var_values[VAR_OUT_W] = var_values[VAR_OW] = s->w;
++
++    ret = av_expr_parse_and_eval(&res, (expr = s->h_expr), var_names, var_values,
++                                 NULL, NULL, NULL, NULL, NULL, 0, ctx);
++    if (ret < 0)
++        goto fail;
++    s->h = (int)res;
++    if (s->h < 0) {
++        av_log(ctx, AV_LOG_ERROR, "Height expression is negative.\n");
++        return AVERROR(EINVAL);
++    }
++    if (!s->h)
++        s->h = inlink->h;
++    var_values[VAR_OUT_H] = var_values[VAR_OH] = s->h;
++
++    ret = av_expr_parse_and_eval(&res, (expr = s->w_expr), var_names, var_values,
++                                 NULL, NULL, NULL, NULL, NULL, 0, ctx);
++    if (ret < 0)
++        goto fail;
++    s->w = (int)res;
++    if (s->w < 0) {
++        av_log(ctx, AV_LOG_ERROR, "Width expression is negative.\n");
++        return AVERROR(EINVAL);
++    }
++    if (!s->w)
++        s->w = inlink->w;
++    var_values[VAR_OUT_W] = var_values[VAR_OW] = s->w;
++
++    if (s->aspect.num && s->aspect.den) {
++        AVRational dar = av_mul_q((AVRational){ s->w, s->h },
++                                  inlink->sample_aspect_ratio.num ?
++                                  inlink->sample_aspect_ratio : (AVRational){ 1, 1 });
++        if (av_cmp_q(dar, s->aspect) < 0)
++            s->w = av_rescale(s->h, s->aspect.num, s->aspect.den);
++        else
++            s->h = av_rescale(s->w, s->aspect.den, s->aspect.num);
++        var_values[VAR_OUT_W] = var_values[VAR_OW] = s->w;
++        var_values[VAR_OUT_H] = var_values[VAR_OH] = s->h;
++    }
++
++    ret = av_expr_parse_and_eval(&res, (expr = s->x_expr), var_names, var_values,
++                                 NULL, NULL, NULL, NULL, NULL, 0, ctx);
++    if (ret < 0)
++        goto fail;
++    s->x = (int)res;
++
++    ret = av_expr_parse_and_eval(&res, (expr = s->y_expr), var_names, var_values,
++                                 NULL, NULL, NULL, NULL, NULL, 0, ctx);
++    if (ret < 0)
++        goto fail;
++    s->y = (int)res;
++
++    if (s->x < 0 || s->x + inlink->w > s->w)
++        s->x = (s->w - inlink->w) / 2;
++    if (s->y < 0 || s->y + inlink->h > s->h)
++        s->y = (s->h - inlink->h) / 2;
++
++    s->w &= ~((1 << desc->log2_chroma_w) - 1);
++    s->h &= ~((1 << desc->log2_chroma_h) - 1);
++    s->x &= ~((1 << desc->log2_chroma_w) - 1);
++    s->y &= ~((1 << desc->log2_chroma_h) - 1);
++
++    if (s->w < inlink->w || s->h < inlink->h) {
++        av_log(ctx, AV_LOG_ERROR,
++               "Padded dimensions (%dx%d) cannot be smaller than input (%dx%d)\n",
++               s->w, s->h, inlink->w, inlink->h);
++        return AVERROR(EINVAL);
++    }
++
++    return 0;
++
++fail:
++    av_log(ctx, AV_LOG_ERROR, "Error evaluating '%s'\n", expr);
++    return ret;
++}
++
++static int pad_vt_config_output(AVFilterLink *outlink)
++{
++    AVFilterContext *ctx = outlink->src;
++    PadVTContext *s = ctx->priv;
++    AVFilterLink *inlink = ctx->inputs[0];
++    FilterLink *inl = ff_filter_link(inlink);
++    FilterLink *outl = ff_filter_link(outlink);
++    AVHWFramesContext *hw_frame_ctx_in;
++    AVHWFramesContext *hw_frame_ctx_out;
++    int err;
++
++    if (!inl->hw_frames_ctx) {
++        av_log(ctx, AV_LOG_ERROR, "A hardware frames reference is required.\n");
++        return AVERROR(EINVAL);
++    }
++
++    hw_frame_ctx_in = (AVHWFramesContext *)inl->hw_frames_ctx->data;
++    s->sw_format = hw_frame_ctx_in->sw_format;
++    if (!format_is_supported(s->sw_format)) {
++        av_log(ctx, AV_LOG_ERROR, "Unsupported input format: %s\n",
++               av_get_pix_fmt_name(s->sw_format));
++        return AVERROR(ENOSYS);
++    }
++
++    s->desc = av_pix_fmt_desc_get(s->sw_format);
++    if (!s->desc)
++        return AVERROR(EINVAL);
++
++    err = eval_expr(ctx);
++    if (err < 0)
++        return err;
++
++    outlink->w = s->w;
++    outlink->h = s->h;
++    outlink->sample_aspect_ratio = inlink->sample_aspect_ratio;
++
++    av_buffer_unref(&outl->hw_frames_ctx);
++    outl->hw_frames_ctx = av_hwframe_ctx_alloc(hw_frame_ctx_in->device_ref);
++    if (!outl->hw_frames_ctx)
++        return AVERROR(ENOMEM);
++
++    hw_frame_ctx_out = (AVHWFramesContext *)outl->hw_frames_ctx->data;
++    hw_frame_ctx_out->format    = AV_PIX_FMT_VIDEOTOOLBOX;
++    hw_frame_ctx_out->sw_format = s->sw_format;
++    hw_frame_ctx_out->width     = outlink->w;
++    hw_frame_ctx_out->height    = outlink->h;
++    ((AVVTFramesContext *)hw_frame_ctx_out->hwctx)->color_range =
++        ((AVVTFramesContext *)hw_frame_ctx_in->hwctx)->color_range;
++
++    err = ff_filter_init_hw_frames(ctx, outlink, 1);
++    if (err < 0)
++        return err;
++
++    err = av_hwframe_ctx_init(outl->hw_frames_ctx);
++    if (err < 0) {
++        av_log(ctx, AV_LOG_ERROR,
++               "Failed to init videotoolbox frame context, %s\n",
++               av_err2str(err));
++        return err;
++    }
++
++    return 0;
++}
++
++static float scale_yuv_component(uint8_t val8, const AVComponentDescriptor *comp)
++{
++    int pixel_size = (comp->depth + comp->shift) / 8;
++    if (pixel_size == 1)
++        return (float)val8 / 255.0f;
++
++    uint16_t val16 = (uint16_t)val8 << (comp->depth - 8 + comp->shift);
++    return (float)val16 / 65535.0f;
++}
++
++static int do_filter_frame(AVFilterLink *inlink, AVFrame *in) API_AVAILABLE(macos(10.11), ios(8.0))
++{
++    AVFilterContext *ctx = inlink->dst;
++    PadVTContext *s = ctx->priv;
++    AVFilterLink *outlink = ctx->outputs[0];
++    AVFrame *out = NULL;
++    const AVPixFmtDescriptor *desc = s->desc;
++    int full_range = (in->color_range == AVCOL_RANGE_JPEG);
++    uint8_t yuv[3];
++    CVMetalTextureRef src_texs[4] = { NULL };
++    CVMetalTextureRef dst_texs[4] = { NULL };
++    int nb_planes = 0;
++    int ret = 0;
++
++    if (s->w == in->width && s->h == in->height && s->x == 0 && s->y == 0)
++        return ff_filter_frame(outlink, in);
++
++    out = ff_get_video_buffer(outlink, outlink->w, outlink->h);
++    if (!out) {
++        ret = AVERROR(ENOMEM);
++        goto fail;
++    }
++
++    ret = av_frame_copy_props(out, in);
++    if (ret < 0)
++        goto fail;
++
++    out->width  = outlink->w;
++    out->height = outlink->h;
++
++    {
++        uint8_t r = s->rgba_color[0];
++        uint8_t g = s->rgba_color[1];
++        uint8_t b = s->rgba_color[2];
++        if (full_range) {
++            yuv[0] = RGB_TO_Y_BT709_FULL(r, g, b);
++            yuv[1] = RGB_TO_U_BT709_FULL(r, g, b);
++            yuv[2] = RGB_TO_V_BT709_FULL(r, g, b);
++        } else {
++            yuv[0] = RGB_TO_Y_BT709(r, g, b);
++            yuv[1] = RGB_TO_U_BT709(r, g, b, 0);
++            yuv[2] = RGB_TO_V_BT709(r, g, b, 0);
++        }
++    }
++
++    @autoreleasepool {
++        id<MTLCommandBuffer> buffer = [s->mtl_queue commandBuffer];
++        if (!buffer) {
++            ret = AVERROR_EXTERNAL;
++            goto pool_done;
++        }
++
++        for (int i = 0; i < desc->nb_components; i++) {
++            const AVComponentDescriptor *comp = &desc->comp[i];
++            int plane = comp->plane;
++            int pixel_size, channels;
++            MTLPixelFormat mtl_fmt;
++            int hsub = (plane == 0) ? 0 : desc->log2_chroma_w;
++            int vsub = (plane == 0) ? 0 : desc->log2_chroma_h;
++            struct mtlPadParams params;
++            id<MTLTexture> tex_src, tex_dst;
++            id<MTLComputeCommandEncoder> encoder;
++
++            if (plane < nb_planes)
++                continue;
++
++            pixel_size = (comp->depth + comp->shift) / 8;
++            channels = comp->step / pixel_size;
++            if (pixel_size == 1)
++                mtl_fmt = (channels == 1) ? MTLPixelFormatR8Unorm : MTLPixelFormatRG8Unorm;
++            else if (pixel_size == 2)
++                mtl_fmt = (channels == 1) ? MTLPixelFormatR16Unorm : MTLPixelFormatRG16Unorm;
++            else {
++                ret = AVERROR(ENOSYS);
++                goto pool_done;
++            }
++
++            if (channels == 1) {
++                float c0 = scale_yuv_component(yuv[i], comp);
++                params.fill_color = simd_make_float4(c0, 0.0f, 0.0f, 1.0f);
++            } else {
++                float c0 = scale_yuv_component(yuv[1], &desc->comp[1]);
++                float c1 = scale_yuv_component(yuv[2], &desc->comp[2]);
++                params.fill_color = simd_make_float4(c0, c1, 0.0f, 1.0f);
++            }
++
++            src_texs[plane] = ff_metal_texture_from_pixbuf(
++                ctx, s->texture_cache, (CVPixelBufferRef)in->data[3], plane, mtl_fmt);
++            dst_texs[plane] = ff_metal_texture_from_pixbuf(
++                ctx, s->texture_cache, (CVPixelBufferRef)out->data[3], plane, mtl_fmt);
++            if (!src_texs[plane] || !dst_texs[plane]) {
++                ret = AVERROR_EXTERNAL;
++                goto pool_done;
++            }
++            nb_planes = plane + 1;
++
++            tex_src = CVMetalTextureGetTexture(src_texs[plane]);
++            tex_dst = CVMetalTextureGetTexture(dst_texs[plane]);
++
++            params.offset   = simd_make_int2(s->x >> hsub, s->y >> vsub);
++            params.src_size = simd_make_int2(
++                AV_CEIL_RSHIFT(in->width, hsub),
++                AV_CEIL_RSHIFT(in->height, vsub));
++
++            encoder = [buffer computeCommandEncoder];
++            if (!encoder) {
++                ret = AVERROR_EXTERNAL;
++                goto pool_done;
++            }
++
++            [encoder setTexture:tex_dst atIndex:0];
++            [encoder setTexture:tex_src atIndex:1];
++            [encoder setBytes:&params length:sizeof(params) atIndex:0];
++            ff_metal_compute_encoder_dispatch(s->mtl_device, s->mtl_pipeline,
++                                              encoder, tex_dst.width, tex_dst.height);
++            [encoder endEncoding];
++        }
++
++        [buffer commit];
++        [buffer waitUntilCompleted];
++    pool_done:;
++    }
++
++    for (int i = 0; i < nb_planes; i++) {
++        if (src_texs[i]) CFRelease(src_texs[i]);
++        if (dst_texs[i]) CFRelease(dst_texs[i]);
++    }
++    CVMetalTextureCacheFlush(s->texture_cache, 0);
++
++    if (ret < 0)
++        goto fail;
++
++    CVBufferPropagateAttachments((CVPixelBufferRef)in->data[3],
++                                 (CVPixelBufferRef)out->data[3]);
++
++    av_frame_free(&in);
++    return ff_filter_frame(outlink, out);
++
++fail:
++    av_frame_free(&in);
++    av_frame_free(&out);
++    return ret;
++}
++
++static int pad_vt_filter_frame(AVFilterLink *inlink, AVFrame *in)
++{
++    if (@available(macOS 10.11, iOS 8.0, *)) {
++        return do_filter_frame(inlink, in);
++    } else {
++        av_frame_free(&in);
++        return AVERROR(ENOSYS);
++    }
++}
++
++#define OFFSET(x) offsetof(PadVTContext, x)
++#define FLAGS (AV_OPT_FLAG_FILTERING_PARAM | AV_OPT_FLAG_VIDEO_PARAM)
++static const AVOption pad_videotoolbox_options[] = {
++    { "width",  "set the pad area width",          OFFSET(w_expr),     AV_OPT_TYPE_STRING,   { .str = "iw" },    0, 0,       FLAGS },
++    { "w",      "set the pad area width",          OFFSET(w_expr),     AV_OPT_TYPE_STRING,   { .str = "iw" },    0, 0,       FLAGS },
++    { "height", "set the pad area height",         OFFSET(h_expr),     AV_OPT_TYPE_STRING,   { .str = "ih" },    0, 0,       FLAGS },
++    { "h",      "set the pad area height",         OFFSET(h_expr),     AV_OPT_TYPE_STRING,   { .str = "ih" },    0, 0,       FLAGS },
++    { "x",      "set the x offset for the input image position", OFFSET(x_expr), AV_OPT_TYPE_STRING, { .str = "0" }, 0, 0, FLAGS },
++    { "y",      "set the y offset for the input image position", OFFSET(y_expr), AV_OPT_TYPE_STRING, { .str = "0" }, 0, 0, FLAGS },
++    { "color",  "set the color of the padded area border", OFFSET(rgba_color), AV_OPT_TYPE_COLOR, { .str = "black" }, 0, 0, FLAGS },
++    { "aspect", "pad to fit an aspect instead of a resolution", OFFSET(aspect), AV_OPT_TYPE_RATIONAL, { .dbl = 0 }, 0, DBL_MAX, FLAGS },
++    { NULL },
++};
++
++AVFILTER_DEFINE_CLASS(pad_videotoolbox);
++
++static const AVFilterPad pad_vt_inputs[] = {
++    {
++        .name         = "default",
++        .type         = AVMEDIA_TYPE_VIDEO,
++        .filter_frame = &pad_vt_filter_frame,
++    },
++};
++
++static const AVFilterPad pad_vt_outputs[] = {
++    {
++        .name         = "default",
++        .type         = AVMEDIA_TYPE_VIDEO,
++        .config_props = &pad_vt_config_output,
++    },
++};
++
++const FFFilter ff_vf_pad_videotoolbox = {
++    .p.name         = "pad_videotoolbox",
++    .p.description  = NULL_IF_CONFIG_SMALL("Pad VideoToolbox frames using Metal compute"),
++    .p.priv_class   = &pad_videotoolbox_class,
++    .p.flags        = AVFILTER_FLAG_HWDEVICE,
++    .priv_size      = sizeof(PadVTContext),
++    .init           = pad_vt_init,
++    .uninit         = pad_vt_uninit,
++    FILTER_INPUTS(pad_vt_inputs),
++    FILTER_OUTPUTS(pad_vt_outputs),
++    FILTER_SINGLE_PIXFMT(AV_PIX_FMT_VIDEOTOOLBOX),
++    .flags_internal = FF_FILTER_FLAG_HWFRAME_AWARE,
++};

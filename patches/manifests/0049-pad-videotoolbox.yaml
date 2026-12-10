@@ -1,0 +1,63 @@
+id: pad-videotoolbox
+patch: 0049-lavfi-vf_pad_videotoolbox-add-metal-pad-filter.patch
+based_on: n9.1
+status: local
+upstream:
+  issue: null
+  # Upstream n9.1 has no VideoToolbox pad filter.
+  commits: []
+dependencies: []              # applies cleanly on n9.1 and after 0001..0048
+platforms:
+  - macos-videotoolbox        # tested on arm64 (Apple M1) and x86_64 (Intel Core i7-8850H)
+reproducer: tests/pad-videotoolbox.sh
+samples: []                   # synthetic lavfi inputs
+failure_without_patch:
+  - "FAIL: filter-present - pad_videotoolbox filter is missing; 0049 is missing"
+  - "FAIL: nv12 - pad_videotoolbox failed for nv12 (rc=234); 0049 is missing"
+  - "FAIL: p010 - pad_videotoolbox failed for p010le (rc=234); 0049 is missing"
+  - "FAIL: yuv420p - pad_videotoolbox failed for yuv420p (rc=234); 0049 is missing"
+  - "FAIL: p010-color - pad_videotoolbox failed for p010le (rc=234); 0049 is missing"
+  - "FAIL: nv12-offset - pad_videotoolbox failed for nv12 (rc=234); 0049 is missing"
+  - "FAIL: nv12-full-range - pad_videotoolbox failed for nv12 (rc=234); 0049 is missing"
+success_with_patch:
+  - "PASS: filter-present - pad_videotoolbox filter is available"
+  - "PASS: nv12 - pad_videotoolbox nv12 (black, tv) SSIM All=1.000000 (>= 0.999)"
+  - "PASS: p010 - pad_videotoolbox p010le (black, tv) SSIM All=0.999997 (>= 0.999)"
+  - "PASS: yuv420p - pad_videotoolbox yuv420p (black, tv) SSIM All=1.000000 (>= 0.999)"
+  - "PASS: p010-color - pad_videotoolbox p010le (red, tv) SSIM All=0.999985 (>= 0.99)"
+  - "PASS: nv12-offset - pad_videotoolbox nv12 (black, tv) SSIM All=1.000000 (>= 0.999)"
+  - "PASS: nv12-full-range - pad_videotoolbox nv12 (black, pc) SSIM All=1.000000 (>= 0.999)"
+notes:
+  - "MECHANISM: adds a Metal compute filter (vf_pad_videotoolbox.m and
+     metal/vf_pad_videotoolbox.metal) using FFmpeg's existing
+     libavfilter/metal/utils.m infrastructure. Each plane of the input and output
+     CVPixelBuffers is mapped via CVMetalTextureCache and dispatched in a
+     single Metal command buffer per frame. Border colors are converted using
+     BT.709 limited- or full-range coefficients scaled to the component bit
+     depth and shift, and CVPixelBuffer attachments are propagated to the
+     output frame."
+  - "FEATURE DETECTION: ErsatzTV detects this feature by checking for
+     `pad_videotoolbox` in `ffmpeg -filters`. Without it, VideoToolbox padding
+     falls back to software pad."
+  - "SCOPE: supports 8- and 10-bit planar and semi-planar YUV VideoToolbox
+     surfaces (nv12, p010, yuv420p, nv16, p210, nv24, p410) with standard pad
+     options (w/width, h/height, x, y, color, aspect). Packed RGB formats such
+     as bgra are not included."
+last_verified:
+  version: n9.1
+  date: 2026-12-10
+  builds:
+    without_patch: n9.1-etv.dev.4483b713
+    with_patch:
+      - n9.1-etv.dev.4483b713 + 0049           # local macosarm64 and macos64 builds
+  how: >-
+    Reproducer on Apple M1 (arm64, macOS 27.0.1) and Intel Core i7-8850H
+    (x86_64, macOS 15.8.3): without_patch fails all 7 cases on both (exit 1);
+    with_patch passes all 7 cases on both (exit 0; SSIM All=1.000000 for nv12,
+    yuv420p, nv12-offset, and nv12-full-range; 0.999997 for p010; 0.999985 for
+    p010-color), plus end-to-end scale_vt + pad_videotoolbox ->
+    h264_videotoolbox (8-bit) and hevc_videotoolbox main10 (10-bit) smoke
+    checks on both platforms. Software FATE was not run because
+    vf_pad_videotoolbox is a VideoToolbox/Metal-only filter not exercised by
+    software FATE.
+remove_when: "Upstream FFmpeg adds a VideoToolbox pad filter supporting nv12 and p010"
