@@ -1,0 +1,873 @@
+Add overlay_amf hardware video filter using D3D11 compute shaders.
+
+Upstream FFmpeg has no AMF overlay filter, so compositing watermarks,
+graphics, or subtitles onto AMF surfaces requires downloading to system
+memory, running software overlay, and re-uploading.
+
+This adds overlay_amf supporting 8-bit nv12 and 10-bit p010 main AMF DX11
+surfaces with bgra and rgba overlay AMF DX11 surfaces, x/y expressions,
+and framesync options (eof_action, shortest, repeatlast). Each frame runs
+a D3D11 compute shader (compiled at init via d3dcompiler_47.dll) directly
+on the underlying ID3D11Texture2D planes with BT.601, BT.709, or BT.2020
+limited- or full-range RGB-to-YUV conversion and 2x2 alpha-weighted chroma
+blending, wrapping the output texture back into an AMFSurface via
+CreateSurfaceFromDX11Native without loading OpenCL.
+
+diff --git a/configure b/configure
+--- a/configure
++++ b/configure
+@@ -4227,6 +4227,7 @@ overlay_qsv_filter_select="qsvvpp"
+ overlay_rkrga_filter_deps="rkrga"
+ overlay_vaapi_filter_deps="vaapi VAProcPipelineCaps_blend_flags"
+ overlay_videotoolbox_filter_deps="metal corevideo coreimage videotoolbox"
++overlay_amf_filter_deps="amf d3d11va"
+ overlay_vulkan_filter_deps="vulkan spirv_compiler"
+ owdenoise_filter_deps="gpl"
+ pad_opencl_filter_deps="opencl"
+diff --git a/libavfilter/Makefile b/libavfilter/Makefile
+--- a/libavfilter/Makefile
++++ b/libavfilter/Makefile
+@@ -433,6 +433,7 @@ OBJS-$(CONFIG_OVERLAY_VAAPI_FILTER)          += vf_overlay_vaapi.o framesync.o v
+ OBJS-$(CONFIG_OVERLAY_VIDEOTOOLBOX_FILTER)   += vf_overlay_videotoolbox.o framesync.o \
+                                                 metal/vf_overlay_videotoolbox.metallib.o \
+                                                 metal/utils.o
++OBJS-$(CONFIG_OVERLAY_AMF_FILTER)            += vf_overlay_amf.o framesync.o
+ OBJS-$(CONFIG_OVERLAY_VULKAN_FILTER)         += vf_overlay_vulkan.o vulkan.o vulkan_filter.o
+ OBJS-$(CONFIG_OWDENOISE_FILTER)              += vf_owdenoise.o
+ OBJS-$(CONFIG_PAD_FILTER)                    += vf_pad.o
+diff --git a/libavfilter/allfilters.c b/libavfilter/allfilters.c
+--- a/libavfilter/allfilters.c
++++ b/libavfilter/allfilters.c
+@@ -401,6 +401,7 @@ extern const FFFilter ff_vf_overlay_qsv;
+ extern const FFFilter ff_vf_overlay_rkrga;
+ extern const FFFilter ff_vf_overlay_vaapi;
+ extern const FFFilter ff_vf_overlay_videotoolbox;
++extern const FFFilter ff_vf_overlay_amf;
+ extern const FFFilter ff_vf_overlay_vulkan;
+ extern const FFFilter ff_vf_overlay_cuda;
+ extern const FFFilter ff_vf_owdenoise;
+diff --git a/libavfilter/vf_overlay_amf.c b/libavfilter/vf_overlay_amf.c
+new file mode 100644
+--- /dev/null
++++ b/libavfilter/vf_overlay_amf.c
+@@ -0,0 +1,820 @@
++/*
++ * This file is part of FFmpeg.
++ *
++ * FFmpeg is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * FFmpeg is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with FFmpeg; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
++ */
++
++#define COBJMACROS
++#define WIN32_LEAN_AND_MEAN
++
++#include <stdint.h>
++#include <string.h>
++#include <windows.h>
++#include <d3d11.h>
++#include <d3dcompiler.h>
++
++#include "AMF/core/Context.h"
++#include "AMF/core/Plane.h"
++#include "AMF/core/Surface.h"
++
++#include "libavutil/common.h"
++#include "libavutil/eval.h"
++#include "libavutil/hwcontext.h"
++#include "libavutil/hwcontext_amf.h"
++#include "libavutil/mem.h"
++#include "libavutil/opt.h"
++#include "libavutil/pixdesc.h"
++
++#include "avfilter.h"
++#include "filters.h"
++#include "framesync.h"
++#include "video.h"
++
++typedef HRESULT (WINAPI *PFN_D3DCOMPILE)(
++    LPCVOID pSrcData, SIZE_T SrcDataSize, LPCSTR pSourceName,
++    const D3D_SHADER_MACRO *pDefines, ID3DInclude *pInclude,
++    LPCSTR pEntrypoint, LPCSTR pTarget, UINT Flags1, UINT Flags2,
++    ID3DBlob **ppCode, ID3DBlob **ppErrorMsgs);
++
++static const char overlay_amf_hlsl[] =
++"cbuffer OverlayParams : register(b0) {\n"
++"    int2   ov_pos;\n"
++"    int2   main_offset;\n"
++"    int2   ov_offset;\n"
++"    int2   ov_size;\n"
++"    int2   dst_size;\n"
++"    int2   pad0;\n"
++"    float4 y_coeff;\n"
++"    float4 u_coeff;\n"
++"    float4 v_coeff;\n"
++"};\n"
++"Texture2D<float>    mainY  : register(t0);\n"
++"Texture2D<float2>   mainUV : register(t0);\n"
++"Texture2D<float4>   ovTex  : register(t1);\n"
++"RWTexture2D<float>  outY   : register(u0);\n"
++"RWTexture2D<float2> outUV  : register(u0);\n"
++"[numthreads(16, 16, 1)]\n"
++"void cs_overlay_y(uint3 tid : SV_DispatchThreadID) {\n"
++"    int2 pos = int2(tid.xy);\n"
++"    if (pos.x >= dst_size.x || pos.y >= dst_size.y) return;\n"
++"    float y = mainY.Load(int3(pos + main_offset, 0));\n"
++"    int2 op = pos - ov_pos;\n"
++"    if (op.x >= 0 && op.x < ov_size.x && op.y >= 0 && op.y < ov_size.y) {\n"
++"        float4 c = ovTex.Load(int3(op + ov_offset, 0));\n"
++"        float y_ov = dot(c.rgb, y_coeff.xyz) + y_coeff.w;\n"
++"        y = lerp(y, y_ov, c.a);\n"
++"    }\n"
++"    outY[pos] = y;\n"
++"}\n"
++"[numthreads(16, 16, 1)]\n"
++"void cs_overlay_uv(uint3 tid : SV_DispatchThreadID) {\n"
++"    int2 pos = int2(tid.xy);\n"
++"    if (pos.x >= dst_size.x || pos.y >= dst_size.y) return;\n"
++"    float2 uv = mainUV.Load(int3(pos + main_offset, 0));\n"
++"    int2 base = pos * 2 - ov_pos;\n"
++"    if (base.x + 1 >= 0 && base.x < ov_size.x && base.y + 1 >= 0 && base.y < ov_size.y) {\n"
++"        float3 rgb_sum = float3(0.0, 0.0, 0.0);\n"
++"        float a_sum = 0.0;\n"
++"        [unroll] for (int dy = 0; dy < 2; dy++) {\n"
++"            [unroll] for (int dx = 0; dx < 2; dx++) {\n"
++"                int2 op = base + int2(dx, dy);\n"
++"                if (op.x >= 0 && op.x < ov_size.x && op.y >= 0 && op.y < ov_size.y) {\n"
++"                    float4 c = ovTex.Load(int3(op + ov_offset, 0));\n"
++"                    rgb_sum += c.rgb * c.a;\n"
++"                    a_sum += c.a;\n"
++"                }\n"
++"            }\n"
++"        }\n"
++"        if (a_sum > 0.0) {\n"
++"            float3 rgb = rgb_sum / a_sum;\n"
++"            float u_ov = dot(rgb, u_coeff.xyz) + u_coeff.w;\n"
++"            float v_ov = dot(rgb, v_coeff.xyz) + v_coeff.w;\n"
++"            uv = lerp(uv, float2(u_ov, v_ov), a_sum * 0.25);\n"
++"        }\n"
++"    }\n"
++"    outUV[pos] = uv;\n"
++"}\n";
++
++typedef struct OverlayAmfParams {
++    int32_t ov_pos[2];
++    int32_t main_offset[2];
++    int32_t ov_offset[2];
++    int32_t ov_size[2];
++    int32_t dst_size[2];
++    int32_t pad0[2];
++    float   y_coeff[4];
++    float   u_coeff[4];
++    float   v_coeff[4];
++} OverlayAmfParams;
++
++typedef struct OverlayAmfSurfaceRef {
++    AMFSurface  *surface;
++    AVBufferRef *device_ref;
++} OverlayAmfSurfaceRef;
++
++static const char *const var_names[] = {
++    "W", "main_w",
++    "H", "main_h",
++    "w", "overlay_w",
++    "h", "overlay_h",
++    NULL
++};
++
++enum {
++    VAR_MAIN_W, VAR_MW,
++    VAR_MAIN_H, VAR_MH,
++    VAR_OVERLAY_W, VAR_OW,
++    VAR_OVERLAY_H, VAR_OH,
++    VARS_NB
++};
++
++typedef struct OverlayAmfContext {
++    const AVClass *class;
++    FFFrameSync fs;
++
++    char *x_expr;
++    char *y_expr;
++    int x_position;
++    int y_position;
++
++    enum AVPixelFormat main_sw_format;
++    enum AVPixelFormat ov_sw_format;
++
++    AVBufferRef *amf_device_ref;
++    AVBufferRef *hwframes_out_ref;
++    AVAMFDeviceContext *amf_device_ctx;
++
++    HMODULE d3dcompiler_dll;
++    ID3D11Device *d3d11_device;
++    ID3D11DeviceContext *d3d11_context;
++    ID3D11ComputeShader *cs_y;
++    ID3D11ComputeShader *cs_uv;
++    ID3D11Buffer *cbuffer;
++} OverlayAmfContext;
++
++static void overlay_amf_free_surface(void *opaque, uint8_t *data)
++{
++    OverlayAmfSurfaceRef *ref = (OverlayAmfSurfaceRef *)opaque;
++
++    if (ref->surface)
++        ref->surface->pVtbl->Release(ref->surface);
++    av_buffer_unref(&ref->device_ref);
++    av_free(ref);
++}
++
++static av_cold void overlay_amf_release_d3d11(OverlayAmfContext *s)
++{
++    if (s->cbuffer) {
++        ID3D11Buffer_Release(s->cbuffer);
++        s->cbuffer = NULL;
++    }
++    if (s->cs_y) {
++        ID3D11ComputeShader_Release(s->cs_y);
++        s->cs_y = NULL;
++    }
++    if (s->cs_uv) {
++        ID3D11ComputeShader_Release(s->cs_uv);
++        s->cs_uv = NULL;
++    }
++    if (s->d3d11_context) {
++        ID3D11DeviceContext_Release(s->d3d11_context);
++        s->d3d11_context = NULL;
++    }
++    s->d3d11_device = NULL;
++}
++
++static av_cold void overlay_amf_uninit(AVFilterContext *ctx)
++{
++    OverlayAmfContext *s = ctx->priv;
++
++    ff_framesync_uninit(&s->fs);
++    overlay_amf_release_d3d11(s);
++    if (s->d3dcompiler_dll) {
++        FreeLibrary(s->d3dcompiler_dll);
++        s->d3dcompiler_dll = NULL;
++    }
++    av_buffer_unref(&s->hwframes_out_ref);
++    av_buffer_unref(&s->amf_device_ref);
++}
++
++static int overlay_amf_compile_shader(AVFilterContext *ctx, PFN_D3DCOMPILE pD3DCompile,
++                                      const char *entry, ID3D11ComputeShader **out_cs)
++{
++    OverlayAmfContext *s = ctx->priv;
++    ID3DBlob *blob = NULL, *err_blob = NULL;
++    HRESULT hr;
++
++    hr = pD3DCompile(overlay_amf_hlsl, sizeof(overlay_amf_hlsl) - 1, "vf_overlay_amf.hlsl",
++                     NULL, NULL, entry, "cs_5_0", 0, 0, &blob, &err_blob);
++    if (FAILED(hr)) {
++        av_log(ctx, AV_LOG_ERROR, "D3DCompile(%s) failed (0x%08lx): %s\n",
++               entry, (unsigned long)hr,
++               err_blob ? (const char *)ID3D10Blob_GetBufferPointer(err_blob) : "");
++        if (err_blob)
++            ID3D10Blob_Release(err_blob);
++        return AVERROR_EXTERNAL;
++    }
++    if (err_blob)
++        ID3D10Blob_Release(err_blob);
++
++    hr = ID3D11Device_CreateComputeShader(s->d3d11_device,
++                                          ID3D10Blob_GetBufferPointer(blob),
++                                          ID3D10Blob_GetBufferSize(blob),
++                                          NULL, out_cs);
++    ID3D10Blob_Release(blob);
++    if (FAILED(hr)) {
++        av_log(ctx, AV_LOG_ERROR, "CreateComputeShader(%s) failed (0x%08lx)\n",
++               entry, (unsigned long)hr);
++        return AVERROR_EXTERNAL;
++    }
++
++    return 0;
++}
++
++static int overlay_amf_init_d3d11(AVFilterContext *ctx)
++{
++    OverlayAmfContext *s = ctx->priv;
++    PFN_D3DCOMPILE pD3DCompile;
++    D3D11_BUFFER_DESC bd = { 0 };
++    HRESULT hr;
++    int ret;
++
++    s->d3d11_device = (ID3D11Device *)s->amf_device_ctx->context->pVtbl->GetDX11Device(
++        s->amf_device_ctx->context, AMF_DX11_0);
++    if (!s->d3d11_device) {
++        av_log(ctx, AV_LOG_ERROR, "AMF context has no D3D11 device\n");
++        return AVERROR(ENOSYS);
++    }
++
++    ID3D11Device_GetImmediateContext(s->d3d11_device, &s->d3d11_context);
++    if (!s->d3d11_context)
++        return AVERROR_EXTERNAL;
++
++    if (!s->d3dcompiler_dll) {
++        s->d3dcompiler_dll = LoadLibraryA("d3dcompiler_47.dll");
++        if (!s->d3dcompiler_dll) {
++            av_log(ctx, AV_LOG_ERROR, "Failed to load d3dcompiler_47.dll\n");
++            return AVERROR(ENOSYS);
++        }
++    }
++
++    pD3DCompile = (PFN_D3DCOMPILE)GetProcAddress(s->d3dcompiler_dll, "D3DCompile");
++    if (!pD3DCompile) {
++        av_log(ctx, AV_LOG_ERROR, "D3DCompile not found in d3dcompiler_47.dll\n");
++        return AVERROR(ENOSYS);
++    }
++
++    ret = overlay_amf_compile_shader(ctx, pD3DCompile, "cs_overlay_y", &s->cs_y);
++    if (ret < 0)
++        return ret;
++
++    ret = overlay_amf_compile_shader(ctx, pD3DCompile, "cs_overlay_uv", &s->cs_uv);
++    if (ret < 0)
++        return ret;
++
++    bd.ByteWidth      = sizeof(OverlayAmfParams);
++    bd.Usage          = D3D11_USAGE_DYNAMIC;
++    bd.BindFlags      = D3D11_BIND_CONSTANT_BUFFER;
++    bd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
++    hr = ID3D11Device_CreateBuffer(s->d3d11_device, &bd, NULL, &s->cbuffer);
++    if (FAILED(hr)) {
++        av_log(ctx, AV_LOG_ERROR, "CreateBuffer failed (0x%08lx)\n", (unsigned long)hr);
++        return AVERROR_EXTERNAL;
++    }
++
++    return 0;
++}
++
++static void compute_yuv_coeffs(enum AVColorSpace colorspace, int full_range, int is_10bit,
++                               float y_coeff[4], float u_coeff[4], float v_coeff[4])
++{
++    double kr, kb, kg;
++    double y_scale, y_off, uv_scale, uv_off;
++    double ur, ug, ub, vr, vg, vb;
++
++    switch (colorspace) {
++    case AVCOL_SPC_BT470BG:
++    case AVCOL_SPC_SMPTE170M:
++        kr = 0.299;
++        kb = 0.114;
++        break;
++    case AVCOL_SPC_BT2020_NCL:
++    case AVCOL_SPC_BT2020_CL:
++        kr = 0.2627;
++        kb = 0.0593;
++        break;
++    default:
++        kr = 0.2126;
++        kb = 0.0722;
++        break;
++    }
++    kg = 1.0 - kr - kb;
++
++    ur = -0.5 * kr / (1.0 - kb);
++    ug = -0.5 * kg / (1.0 - kb);
++    ub =  0.5;
++    vr =  0.5;
++    vg = -0.5 * kg / (1.0 - kr);
++    vb = -0.5 * kb / (1.0 - kr);
++
++    if (is_10bit) {
++        if (full_range) {
++            y_scale  = (1023.0 * 64.0) / 65535.0;
++            y_off    = 0.0;
++            uv_scale = (1023.0 * 64.0) / 65535.0;
++            uv_off   = (512.0 * 64.0) / 65535.0;
++        } else {
++            y_scale  = (876.0 * 64.0) / 65535.0;
++            y_off    = (64.0 * 64.0) / 65535.0;
++            uv_scale = (896.0 * 64.0) / 65535.0;
++            uv_off   = (512.0 * 64.0) / 65535.0;
++        }
++    } else {
++        if (full_range) {
++            y_scale  = 1.0;
++            y_off    = 0.0;
++            uv_scale = 1.0;
++            uv_off   = 128.0 / 255.0;
++        } else {
++            y_scale  = 219.0 / 255.0;
++            y_off    = 16.0 / 255.0;
++            uv_scale = 224.0 / 255.0;
++            uv_off   = 128.0 / 255.0;
++        }
++    }
++
++    y_coeff[0] = (float)(kr * y_scale);
++    y_coeff[1] = (float)(kg * y_scale);
++    y_coeff[2] = (float)(kb * y_scale);
++    y_coeff[3] = (float)y_off;
++
++    u_coeff[0] = (float)(ur * uv_scale);
++    u_coeff[1] = (float)(ug * uv_scale);
++    u_coeff[2] = (float)(ub * uv_scale);
++    u_coeff[3] = (float)uv_off;
++
++    v_coeff[0] = (float)(vr * uv_scale);
++    v_coeff[1] = (float)(vg * uv_scale);
++    v_coeff[2] = (float)(vb * uv_scale);
++    v_coeff[3] = (float)uv_off;
++}
++
++static int overlay_amf_update_cbuffer(OverlayAmfContext *s, const OverlayAmfParams *params)
++{
++    D3D11_MAPPED_SUBRESOURCE mapped;
++    HRESULT hr;
++
++    hr = ID3D11DeviceContext_Map(s->d3d11_context, (ID3D11Resource *)s->cbuffer,
++                                 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped);
++    if (FAILED(hr))
++        return AVERROR_EXTERNAL;
++    memcpy(mapped.pData, params, sizeof(*params));
++    ID3D11DeviceContext_Unmap(s->d3d11_context, (ID3D11Resource *)s->cbuffer, 0);
++    return 0;
++}
++
++static int overlay_amf_blend(FFFrameSync *fs)
++{
++    AVFilterContext *ctx = fs->parent;
++    OverlayAmfContext *s = ctx->priv;
++    AVFilterLink *outlink = ctx->outputs[0];
++    AVFrame *in_main = NULL, *in_ov = NULL, *out = NULL;
++    AMFSurface *main_surf, *ov_surf, *out_surf = NULL;
++    AMFPlane *main_py, *main_puv, *ov_p;
++    ID3D11Texture2D *main_tex, *ov_tex, *out_tex = NULL;
++    ID3D11ShaderResourceView *srv_y = NULL, *srv_uv = NULL, *srv_ov = NULL;
++    ID3D11UnorderedAccessView *uav_y = NULL, *uav_uv = NULL;
++    OverlayAmfSurfaceRef *sref = NULL;
++    int is_10bit = (s->main_sw_format == AV_PIX_FMT_P010);
++    DXGI_FORMAT tex_fmt = is_10bit ? DXGI_FORMAT_P010 : DXGI_FORMAT_NV12;
++    DXGI_FORMAT y_fmt   = is_10bit ? DXGI_FORMAT_R16_UNORM : DXGI_FORMAT_R8_UNORM;
++    DXGI_FORMAT uv_fmt  = is_10bit ? DXGI_FORMAT_R16G16_UNORM : DXGI_FORMAT_R8G8_UNORM;
++    DXGI_FORMAT ov_fmt  = (s->ov_sw_format == AV_PIX_FMT_RGBA) ?
++                          DXGI_FORMAT_R8G8B8A8_UNORM : DXGI_FORMAT_B8G8R8A8_UNORM;
++    D3D11_TEXTURE2D_DESC td = { 0 };
++    D3D11_SHADER_RESOURCE_VIEW_DESC srvd = { 0 };
++    D3D11_UNORDERED_ACCESS_VIEW_DESC uavd = { 0 };
++    OverlayAmfParams params = { 0 };
++    AMF_RESULT res;
++    HRESULT hr;
++    int ret;
++
++    ret = ff_framesync_get_frame(fs, 0, &in_main, 0);
++    if (ret < 0)
++        return ret;
++    ret = ff_framesync_get_frame(fs, 1, &in_ov, 0);
++    if (ret < 0)
++        return ret;
++
++    if (!in_main)
++        return AVERROR_BUG;
++
++    if (!in_ov) {
++        out = av_frame_clone(in_main);
++        if (!out)
++            return AVERROR(ENOMEM);
++        av_buffer_unref(&out->hw_frames_ctx);
++        out->hw_frames_ctx = av_buffer_ref(s->hwframes_out_ref);
++        if (!out->hw_frames_ctx) {
++            av_frame_free(&out);
++            return AVERROR(ENOMEM);
++        }
++        out->pts = av_rescale_q(fs->pts, fs->time_base, outlink->time_base);
++        return ff_filter_frame(outlink, out);
++    }
++
++    main_surf = (AMFSurface *)in_main->data[0];
++    ov_surf   = (AMFSurface *)in_ov->data[0];
++    if (!main_surf || !ov_surf)
++        return AVERROR(EINVAL);
++
++    res = main_surf->pVtbl->Convert(main_surf, AMF_MEMORY_DX11);
++    if (res != AMF_OK) {
++        av_log(ctx, AV_LOG_ERROR, "Main Convert(AMF_MEMORY_DX11) failed with error %d\n", res);
++        return AVERROR_EXTERNAL;
++    }
++    res = ov_surf->pVtbl->Convert(ov_surf, AMF_MEMORY_DX11);
++    if (res != AMF_OK) {
++        av_log(ctx, AV_LOG_ERROR, "Overlay Convert(AMF_MEMORY_DX11) failed with error %d\n", res);
++        return AVERROR_EXTERNAL;
++    }
++
++    main_py  = main_surf->pVtbl->GetPlaneAt(main_surf, 0);
++    main_puv = main_surf->pVtbl->GetPlaneAt(main_surf, 1);
++    ov_p     = ov_surf->pVtbl->GetPlaneAt(ov_surf, 0);
++    if (!main_py || !ov_p)
++        return AVERROR_EXTERNAL;
++
++    main_tex = (ID3D11Texture2D *)main_py->pVtbl->GetNative(main_py);
++    ov_tex   = (ID3D11Texture2D *)ov_p->pVtbl->GetNative(ov_p);
++    if (!main_tex || !ov_tex)
++        return AVERROR_EXTERNAL;
++
++    td.Width              = outlink->w;
++    td.Height             = outlink->h;
++    td.MipLevels          = 1;
++    td.ArraySize          = 1;
++    td.Format             = tex_fmt;
++    td.SampleDesc.Count   = 1;
++    td.Usage              = D3D11_USAGE_DEFAULT;
++    td.BindFlags          = D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_SHADER_RESOURCE;
++    hr = ID3D11Device_CreateTexture2D(s->d3d11_device, &td, NULL, &out_tex);
++    if (FAILED(hr)) {
++        av_log(ctx, AV_LOG_ERROR, "CreateTexture2D failed (0x%08lx)\n", (unsigned long)hr);
++        ret = AVERROR_EXTERNAL;
++        goto fail;
++    }
++
++    srvd.ViewDimension       = D3D11_SRV_DIMENSION_TEXTURE2D;
++    srvd.Texture2D.MipLevels = 1;
++    srvd.Format              = y_fmt;
++    hr = ID3D11Device_CreateShaderResourceView(s->d3d11_device, (ID3D11Resource *)main_tex, &srvd, &srv_y);
++    if (FAILED(hr)) {
++        av_log(ctx, AV_LOG_ERROR, "CreateShaderResourceView(Y) failed (0x%08lx)\n", (unsigned long)hr);
++        ret = AVERROR_EXTERNAL;
++        goto fail;
++    }
++    srvd.Format = uv_fmt;
++    hr = ID3D11Device_CreateShaderResourceView(s->d3d11_device, (ID3D11Resource *)main_tex, &srvd, &srv_uv);
++    if (FAILED(hr)) {
++        av_log(ctx, AV_LOG_ERROR, "CreateShaderResourceView(UV) failed (0x%08lx)\n", (unsigned long)hr);
++        ret = AVERROR_EXTERNAL;
++        goto fail;
++    }
++    srvd.Format = ov_fmt;
++    hr = ID3D11Device_CreateShaderResourceView(s->d3d11_device, (ID3D11Resource *)ov_tex, &srvd, &srv_ov);
++    if (FAILED(hr)) {
++        av_log(ctx, AV_LOG_ERROR, "CreateShaderResourceView(overlay) failed (0x%08lx)\n", (unsigned long)hr);
++        ret = AVERROR_EXTERNAL;
++        goto fail;
++    }
++
++    uavd.ViewDimension = D3D11_UAV_DIMENSION_TEXTURE2D;
++    uavd.Format        = y_fmt;
++    hr = ID3D11Device_CreateUnorderedAccessView(s->d3d11_device, (ID3D11Resource *)out_tex, &uavd, &uav_y);
++    if (FAILED(hr)) {
++        av_log(ctx, AV_LOG_ERROR, "CreateUnorderedAccessView(Y) failed (0x%08lx)\n", (unsigned long)hr);
++        ret = AVERROR_EXTERNAL;
++        goto fail;
++    }
++    uavd.Format = uv_fmt;
++    hr = ID3D11Device_CreateUnorderedAccessView(s->d3d11_device, (ID3D11Resource *)out_tex, &uavd, &uav_uv);
++    if (FAILED(hr)) {
++        av_log(ctx, AV_LOG_ERROR, "CreateUnorderedAccessView(UV) failed (0x%08lx)\n", (unsigned long)hr);
++        ret = AVERROR_EXTERNAL;
++        goto fail;
++    }
++
++    compute_yuv_coeffs(in_main->colorspace, in_main->color_range == AVCOL_RANGE_JPEG,
++                       is_10bit, params.y_coeff, params.u_coeff, params.v_coeff);
++
++    if (s->amf_device_ctx->lock)
++        s->amf_device_ctx->lock(s->amf_device_ctx->lock_ctx);
++
++    {
++        ID3D11ShaderResourceView *srvs[2];
++        ID3D11ShaderResourceView *null_srvs[2] = { NULL, NULL };
++        ID3D11UnorderedAccessView *null_uav = NULL;
++        int uv_off_x = main_puv ? (int)main_puv->pVtbl->GetOffsetX(main_puv) :
++                                  (int)main_py->pVtbl->GetOffsetX(main_py) / 2;
++        int uv_off_y = main_puv ? (int)main_puv->pVtbl->GetOffsetY(main_puv) :
++                                  (int)main_py->pVtbl->GetOffsetY(main_py) / 2;
++
++        params.ov_pos[0]      = s->x_position;
++        params.ov_pos[1]      = s->y_position;
++        params.main_offset[0] = (int)main_py->pVtbl->GetOffsetX(main_py);
++        params.main_offset[1] = (int)main_py->pVtbl->GetOffsetY(main_py);
++        params.ov_offset[0]   = (int)ov_p->pVtbl->GetOffsetX(ov_p);
++        params.ov_offset[1]   = (int)ov_p->pVtbl->GetOffsetY(ov_p);
++        params.ov_size[0]     = in_ov->width;
++        params.ov_size[1]     = in_ov->height;
++        params.dst_size[0]    = outlink->w;
++        params.dst_size[1]    = outlink->h;
++        ret = overlay_amf_update_cbuffer(s, &params);
++        if (ret == 0) {
++            srvs[0] = srv_y;
++            srvs[1] = srv_ov;
++            ID3D11DeviceContext_CSSetConstantBuffers(s->d3d11_context, 0, 1, &s->cbuffer);
++            ID3D11DeviceContext_CSSetShader(s->d3d11_context, s->cs_y, NULL, 0);
++            ID3D11DeviceContext_CSSetShaderResources(s->d3d11_context, 0, 2, srvs);
++            ID3D11DeviceContext_CSSetUnorderedAccessViews(s->d3d11_context, 0, 1, &uav_y, NULL);
++            ID3D11DeviceContext_Dispatch(s->d3d11_context, (outlink->w + 15) / 16, (outlink->h + 15) / 16, 1);
++
++            params.main_offset[0] = uv_off_x;
++            params.main_offset[1] = uv_off_y;
++            params.dst_size[0]    = outlink->w >> 1;
++            params.dst_size[1]    = outlink->h >> 1;
++            ret = overlay_amf_update_cbuffer(s, &params);
++            if (ret == 0) {
++                srvs[0] = srv_uv;
++                srvs[1] = srv_ov;
++                ID3D11DeviceContext_CSSetShader(s->d3d11_context, s->cs_uv, NULL, 0);
++                ID3D11DeviceContext_CSSetShaderResources(s->d3d11_context, 0, 2, srvs);
++                ID3D11DeviceContext_CSSetUnorderedAccessViews(s->d3d11_context, 0, 1, &uav_uv, NULL);
++                ID3D11DeviceContext_Dispatch(s->d3d11_context, ((outlink->w >> 1) + 15) / 16, ((outlink->h >> 1) + 15) / 16, 1);
++            }
++
++            ID3D11DeviceContext_CSSetShaderResources(s->d3d11_context, 0, 2, null_srvs);
++            ID3D11DeviceContext_CSSetUnorderedAccessViews(s->d3d11_context, 0, 1, &null_uav, NULL);
++            ID3D11DeviceContext_Flush(s->d3d11_context);
++        }
++    }
++
++    if (s->amf_device_ctx->unlock)
++        s->amf_device_ctx->unlock(s->amf_device_ctx->lock_ctx);
++
++    if (ret < 0)
++        goto fail;
++
++    res = s->amf_device_ctx->context->pVtbl->CreateSurfaceFromDX11Native(
++        s->amf_device_ctx->context, out_tex, &out_surf, NULL);
++    if (res != AMF_OK || !out_surf) {
++        av_log(ctx, AV_LOG_ERROR, "CreateSurfaceFromDX11Native failed with error %d\n", res);
++        ret = AVERROR_EXTERNAL;
++        goto fail;
++    }
++    out_surf->pVtbl->SetFrameType(out_surf, main_surf->pVtbl->GetFrameType(main_surf));
++
++    out = av_frame_alloc();
++    if (!out) {
++        ret = AVERROR(ENOMEM);
++        goto fail;
++    }
++    ret = av_hwframe_get_buffer(s->hwframes_out_ref, out, 0);
++    if (ret < 0)
++        goto fail;
++
++    sref = av_mallocz(sizeof(*sref));
++    if (!sref) {
++        ret = AVERROR(ENOMEM);
++        goto fail;
++    }
++    sref->surface    = out_surf;
++    sref->device_ref = av_buffer_ref(s->amf_device_ref);
++    if (!sref->device_ref) {
++        av_free(sref);
++        ret = AVERROR(ENOMEM);
++        goto fail;
++    }
++    out->data[0] = (uint8_t *)out_surf;
++    out->buf[1]  = av_buffer_create((uint8_t *)out_surf, sizeof(AMFSurface),
++                                    overlay_amf_free_surface, sref,
++                                    AV_BUFFER_FLAG_READONLY);
++    if (!out->buf[1]) {
++        av_buffer_unref(&sref->device_ref);
++        av_free(sref);
++        ret = AVERROR(ENOMEM);
++        goto fail;
++    }
++    out_surf = NULL;
++
++    ret = av_frame_copy_props(out, in_main);
++    if (ret < 0)
++        goto fail;
++
++    out->pts = av_rescale_q(fs->pts, fs->time_base, outlink->time_base);
++
++    ID3D11UnorderedAccessView_Release(uav_uv);
++    ID3D11UnorderedAccessView_Release(uav_y);
++    ID3D11ShaderResourceView_Release(srv_ov);
++    ID3D11ShaderResourceView_Release(srv_uv);
++    ID3D11ShaderResourceView_Release(srv_y);
++    ID3D11Texture2D_Release(out_tex);
++    return ff_filter_frame(outlink, out);
++
++fail:
++    if (uav_uv) ID3D11UnorderedAccessView_Release(uav_uv);
++    if (uav_y)  ID3D11UnorderedAccessView_Release(uav_y);
++    if (srv_ov) ID3D11ShaderResourceView_Release(srv_ov);
++    if (srv_uv) ID3D11ShaderResourceView_Release(srv_uv);
++    if (srv_y)  ID3D11ShaderResourceView_Release(srv_y);
++    if (out_surf) out_surf->pVtbl->Release(out_surf);
++    if (out_tex)  ID3D11Texture2D_Release(out_tex);
++    av_frame_free(&out);
++    return ret;
++}
++
++static av_cold int overlay_amf_init(AVFilterContext *ctx)
++{
++    OverlayAmfContext *s = ctx->priv;
++    s->fs.on_event = overlay_amf_blend;
++    return 0;
++}
++
++static int overlay_amf_config_output(AVFilterLink *outlink)
++{
++    AVFilterContext *ctx = outlink->src;
++    OverlayAmfContext *s = ctx->priv;
++    AVFilterLink *inlink_main = ctx->inputs[0];
++    AVFilterLink *inlink_ov   = ctx->inputs[1];
++    FilterLink *inl_main = ff_filter_link(inlink_main);
++    FilterLink *inl_ov   = ff_filter_link(inlink_ov);
++    FilterLink *outl     = ff_filter_link(outlink);
++    AVHWFramesContext *main_frames, *ov_frames, *out_frames;
++    AVHWDeviceContext *hwdev_ctx;
++    double var_values[VARS_NB], res;
++    int ret;
++
++    if (!inl_main->hw_frames_ctx || !inl_ov->hw_frames_ctx) {
++        av_log(ctx, AV_LOG_ERROR, "Both inputs must provide AMF hardware frames.\n");
++        return AVERROR(EINVAL);
++    }
++
++    main_frames = (AVHWFramesContext *)inl_main->hw_frames_ctx->data;
++    ov_frames   = (AVHWFramesContext *)inl_ov->hw_frames_ctx->data;
++
++    s->main_sw_format = main_frames->sw_format;
++    if (s->main_sw_format != AV_PIX_FMT_NV12 && s->main_sw_format != AV_PIX_FMT_P010) {
++        av_log(ctx, AV_LOG_ERROR, "Unsupported main input format: %s\n",
++               av_get_pix_fmt_name(s->main_sw_format));
++        return AVERROR(ENOSYS);
++    }
++
++    s->ov_sw_format = ov_frames->sw_format;
++    if (s->ov_sw_format != AV_PIX_FMT_BGRA && s->ov_sw_format != AV_PIX_FMT_RGBA) {
++        av_log(ctx, AV_LOG_ERROR, "Unsupported overlay input format: %s\n",
++               av_get_pix_fmt_name(s->ov_sw_format));
++        return AVERROR(ENOSYS);
++    }
++
++    var_values[VAR_MAIN_W]    = var_values[VAR_MW] = inlink_main->w;
++    var_values[VAR_MAIN_H]    = var_values[VAR_MH] = inlink_main->h;
++    var_values[VAR_OVERLAY_W] = var_values[VAR_OW] = inlink_ov->w;
++    var_values[VAR_OVERLAY_H] = var_values[VAR_OH] = inlink_ov->h;
++
++    ret = av_expr_parse_and_eval(&res, s->x_expr, var_names, var_values,
++                                 NULL, NULL, NULL, NULL, NULL, 0, ctx);
++    if (ret < 0) {
++        av_log(ctx, AV_LOG_ERROR, "Error evaluating x expression '%s'\n", s->x_expr);
++        return ret;
++    }
++    s->x_position = (int)res;
++
++    ret = av_expr_parse_and_eval(&res, s->y_expr, var_names, var_values,
++                                 NULL, NULL, NULL, NULL, NULL, 0, ctx);
++    if (ret < 0) {
++        av_log(ctx, AV_LOG_ERROR, "Error evaluating y expression '%s'\n", s->y_expr);
++        return ret;
++    }
++    s->y_position = (int)res;
++
++    overlay_amf_release_d3d11(s);
++    av_buffer_unref(&s->amf_device_ref);
++    av_buffer_unref(&s->hwframes_out_ref);
++
++    ret = av_hwdevice_ctx_create_derived(&s->amf_device_ref, AV_HWDEVICE_TYPE_AMF,
++                                         main_frames->device_ref, 0);
++    if (ret < 0)
++        return ret;
++
++    hwdev_ctx = (AVHWDeviceContext *)s->amf_device_ref->data;
++    s->amf_device_ctx = (AVAMFDeviceContext *)hwdev_ctx->hwctx;
++
++    ret = overlay_amf_init_d3d11(ctx);
++    if (ret < 0)
++        return ret;
++
++    outlink->w                   = inlink_main->w;
++    outlink->h                   = inlink_main->h;
++    outlink->sample_aspect_ratio = inlink_main->sample_aspect_ratio;
++    outlink->time_base           = inlink_main->time_base;
++
++    s->hwframes_out_ref = av_hwframe_ctx_alloc(s->amf_device_ref);
++    if (!s->hwframes_out_ref)
++        return AVERROR(ENOMEM);
++
++    out_frames = (AVHWFramesContext *)s->hwframes_out_ref->data;
++    out_frames->format    = AV_PIX_FMT_AMF_SURFACE;
++    out_frames->sw_format = s->main_sw_format;
++    out_frames->width     = outlink->w;
++    out_frames->height    = outlink->h;
++
++    ret = av_hwframe_ctx_init(s->hwframes_out_ref);
++    if (ret < 0) {
++        av_log(ctx, AV_LOG_ERROR, "Failed to init AMF frame context: %s\n", av_err2str(ret));
++        return ret;
++    }
++
++    av_buffer_unref(&outl->hw_frames_ctx);
++    outl->hw_frames_ctx = av_buffer_ref(s->hwframes_out_ref);
++    if (!outl->hw_frames_ctx)
++        return AVERROR(ENOMEM);
++
++    s->fs.time_base = outlink->time_base;
++    ret = ff_framesync_init_dualinput(&s->fs, ctx);
++    if (ret < 0)
++        return ret;
++
++    return ff_framesync_configure(&s->fs);
++}
++
++static int overlay_amf_activate(AVFilterContext *ctx)
++{
++    OverlayAmfContext *s = ctx->priv;
++    return ff_framesync_activate(&s->fs);
++}
++
++#define OFFSET(x) offsetof(OverlayAmfContext, x)
++#define FLAGS (AV_OPT_FLAG_FILTERING_PARAM | AV_OPT_FLAG_VIDEO_PARAM)
++static const AVOption overlay_amf_options[] = {
++    { "x", "Overlay x position", OFFSET(x_expr), AV_OPT_TYPE_STRING, { .str = "0" }, 0, 0, FLAGS },
++    { "y", "Overlay y position", OFFSET(y_expr), AV_OPT_TYPE_STRING, { .str = "0" }, 0, 0, FLAGS },
++    { "eof_action", "Action to take when encountering EOF from secondary input",
++        OFFSET(fs.opt_eof_action), AV_OPT_TYPE_INT, { .i64 = EOF_ACTION_REPEAT },
++        EOF_ACTION_REPEAT, EOF_ACTION_PASS, FLAGS, .unit = "eof_action" },
++        { "repeat", "Repeat the previous frame.",   0, AV_OPT_TYPE_CONST, { .i64 = EOF_ACTION_REPEAT }, .flags = FLAGS, .unit = "eof_action" },
++        { "endall", "End both streams.",            0, AV_OPT_TYPE_CONST, { .i64 = EOF_ACTION_ENDALL }, .flags = FLAGS, .unit = "eof_action" },
++        { "pass",   "Pass through the main input.", 0, AV_OPT_TYPE_CONST, { .i64 = EOF_ACTION_PASS },   .flags = FLAGS, .unit = "eof_action" },
++    { "shortest", "force termination when the shortest input terminates", OFFSET(fs.opt_shortest), AV_OPT_TYPE_BOOL, { .i64 = 0 }, 0, 1, FLAGS },
++    { "repeatlast", "repeat overlay of the last overlay frame", OFFSET(fs.opt_repeatlast), AV_OPT_TYPE_BOOL, { .i64 = 1 }, 0, 1, FLAGS },
++    { NULL },
++};
++
++FRAMESYNC_DEFINE_CLASS(overlay_amf, OverlayAmfContext, fs);
++
++static const AVFilterPad overlay_amf_inputs[] = {
++    {
++        .name = "main",
++        .type = AVMEDIA_TYPE_VIDEO,
++    },
++    {
++        .name = "overlay",
++        .type = AVMEDIA_TYPE_VIDEO,
++    },
++};
++
++static const AVFilterPad overlay_amf_outputs[] = {
++    {
++        .name         = "default",
++        .type         = AVMEDIA_TYPE_VIDEO,
++        .config_props = overlay_amf_config_output,
++    },
++};
++
++const FFFilter ff_vf_overlay_amf = {
++    .p.name         = "overlay_amf",
++    .p.description  = NULL_IF_CONFIG_SMALL("Overlay AMF frames using D3D11 compute"),
++    .priv_size      = sizeof(OverlayAmfContext),
++    .p.priv_class   = &overlay_amf_class,
++    .init           = overlay_amf_init,
++    .uninit         = overlay_amf_uninit,
++    .activate       = overlay_amf_activate,
++    .preinit        = overlay_amf_framesync_preinit,
++    FILTER_SINGLE_PIXFMT(AV_PIX_FMT_AMF_SURFACE),
++    FILTER_INPUTS(overlay_amf_inputs),
++    FILTER_OUTPUTS(overlay_amf_outputs),
++    .flags_internal = FF_FILTER_FLAG_HWFRAME_AWARE,
++    .p.flags        = AVFILTER_FLAG_HWDEVICE,
++};
