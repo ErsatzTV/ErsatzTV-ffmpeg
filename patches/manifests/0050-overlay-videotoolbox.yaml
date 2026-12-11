@@ -1,0 +1,80 @@
+id: overlay-videotoolbox
+patch: 0050-lavfi-vf_overlay_videotoolbox-add-metal-overlay-filter.patch
+based_on: n9.1
+author: jellyfin-ffmpeg
+status: carried
+upstream:
+  issue: null
+  # Upstream n9.1 has no VideoToolbox overlay filter.
+  commits: []
+  source: https://github.com/jellyfin/jellyfin-ffmpeg
+  tracks: debian/patches/0044-add-vf-overlay-videotoolbox-filter.patch (e965dc63b4642af56f1d48b0a8b5d5f103440bfa)
+dependencies:
+  - rkmpp-rkrga               # context lines in configure, libavfilter/Makefile and allfilters.c
+platforms:
+  - macos-videotoolbox        # tested on arm64 (Apple M1) and x86_64 (Intel Core i7-8850H)
+reproducer: tests/overlay-videotoolbox.sh
+samples: []                   # synthetic lavfi inputs
+failure_without_patch:
+  - "No such filter: 'overlay_videotoolbox'"
+  - "FAIL: filter-present - overlay_videotoolbox filter is missing; 0050 is missing"
+  - "FAIL: nv12-bgra - overlay_videotoolbox failed for nv12+bgra (rc=8); 0050 is missing"
+  - "FAIL: p010-bgra - overlay_videotoolbox failed for p010le+bgra (rc=8); 0050 is missing"
+  - "FAIL: nv12-bgra-offset - overlay_videotoolbox failed for nv12+bgra (rc=8); 0050 is missing"
+  - "FAIL: nv12-nv12 - overlay_videotoolbox failed for nv12+nv12 (rc=8); 0050 is missing"
+  - "FAIL: p010-p010 - overlay_videotoolbox failed for p010le+p010le (rc=8); 0050 is missing"
+  - "FAIL: nv12-ayuv64 - overlay_videotoolbox failed for nv12+ayuv64le (rc=8); 0050 is missing"
+  - "FAIL: eof-pass - overlay_videotoolbox failed for nv12+bgra (rc=8); 0050 is missing"
+  - "FAIL: unsupported-main - expected Unsupported main input format error (rc=8); 0050 is missing"
+success_with_patch:
+  - "PASS: filter-present - overlay_videotoolbox filter is available"
+  - "PASS: nv12-bgra - overlay_videotoolbox nv12+bgra SSIM All=0.994548 (>= 0.99)"
+  - "PASS: p010-bgra - overlay_videotoolbox p010le+bgra SSIM All=0.992965 (>= 0.99)"
+  - "PASS: nv12-bgra-offset - overlay_videotoolbox nv12+bgra SSIM All=0.995192 (>= 0.99)"
+  - "PASS: nv12-nv12 - overlay_videotoolbox nv12+nv12 SSIM All=0.986406 (>= 0.98)"
+  - "PASS: p010-p010 - overlay_videotoolbox p010le+p010le SSIM All=0.986953 (>= 0.98)"
+  - "PASS: nv12-ayuv64 - overlay_videotoolbox nv12+ayuv64le SSIM All=0.986816 (>= 0.98)"
+  - "PASS: eof-pass - overlay_videotoolbox nv12+bgra SSIM All=0.994543 (>= 0.99)"
+  - "PASS: unsupported-main - overlay_videotoolbox rejected yuv420p with Unsupported main input format"
+notes:
+  - "MECHANISM: adds a Metal compute filter (vf_overlay_videotoolbox.m and
+     metal/vf_overlay_videotoolbox.metal) and updates
+     ff_metal_texture_from_pixbuf in libavfilter/metal/utils.m to handle
+     non-planar CVPixelBuffers (BGRA, 64RGBALE). When the overlay surface is
+     bgra, blend_shader_bgra_overlay composites directly onto the nv12/p010
+     luma and chroma planes in Metal. For nv12, p010, and ayuv64 overlays,
+     inputs are converted through 16-bit RGBA via VTPixelTransferSession,
+     blended in blend_shader, and converted back."
+  - "PORT ADAPTATIONS: compared with jellyfin-ffmpeg's 0044, adds
+     `const AVClass *class` as the first field of OverlayVideoToolboxContext
+     so AVOption init does not overwrite `device_ref`, adds grid bounds checks
+     to both Metal kernels, uses CVPixelBufferGetWidth/Height for intermediate
+     buffer allocation (fixing non-planar ayuv64 overlays), and propagates
+     CVPixelBuffer attachments on the BGRA direct-blend path."
+  - "FEATURE DETECTION: ErsatzTV detects this feature by checking for
+     `overlay_videotoolbox` in `ffmpeg -filters`. Without it, VideoToolbox
+     overlays fall back to software overlay."
+  - "SCOPE: supports nv12 and p010 main VideoToolbox surfaces with nv12, p010,
+     ayuv64, and bgra overlays, and framesync options (x, y, eof_action,
+     shortest, repeatlast). Planar yuv420p main surfaces are rejected."
+last_verified:
+  version: n9.1
+  date: 2026-12-10
+  builds:
+    without_patch: n9.1-etv.dev.c4ee7c1e
+    with_patch:
+      - n9.1-etv.dev.c4ee7c1e + 0050           # local macosarm64 and macos64 builds
+  how: >-
+    Reproducer on Apple M1 (arm64, macOS 27.0.1) and Intel Core i7-8850H
+    (x86_64, macOS 15.8.3): without_patch fails all 9 cases on both (exit 1);
+    with_patch passes all 9 cases on both (exit 0; arm64 SSIM All=0.994548 for
+    nv12-bgra, 0.992965 for p010-bgra, 0.995192 for nv12-bgra-offset, 0.986406
+    for nv12-nv12, 0.986953 for p010-p010, 0.986816 for nv12-ayuv64, 0.994543
+    for eof-pass; x86_64 SSIM All=0.994504 for nv12-bgra, 0.993044 for
+    p010-bgra, 0.995134 for nv12-bgra-offset, 0.994327 for nv12-nv12, 0.994820
+    for p010-p010, 0.994576 for nv12-ayuv64, 0.994508 for eof-pass), plus
+    end-to-end scale_vt + overlay_videotoolbox -> h264_videotoolbox (8-bit)
+    and hevc_videotoolbox main10 (10-bit) smoke checks on both platforms.
+    Software FATE was not run because vf_overlay_videotoolbox is a
+    VideoToolbox/Metal-only filter not exercised by software FATE.
+remove_when: "Upstream FFmpeg adds a VideoToolbox overlay filter supporting nv12 and p010"
