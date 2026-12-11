@@ -1,0 +1,70 @@
+id: overlay-amf
+patch: 0052-lavfi-vf_overlay_amf-add-d3d11-overlay-filter.patch
+based_on: n9.1
+status: local
+upstream:
+  issue: null
+  # Upstream n9.1 has no AMF overlay filter.
+  commits: []
+dependencies:
+  - overlay-videotoolbox      # context lines in configure, libavfilter/Makefile and allfilters.c
+platforms:
+  - windows-amf               # tested on Polaris (WX 3200), Vega 6 APU, and RDNA2 (RX 6600M, Radeon 680M)
+reproducer: tests/overlay-amf.sh
+samples: []                   # synthetic lavfi inputs
+failure_without_patch:
+  - "No such filter: 'overlay_amf'"
+  - "FAIL: filter-present - overlay_amf filter is missing; 0052 is missing"
+  - "FAIL: nv12-bgra - overlay_amf failed for nv12+bgra (rc=8); 0052 is missing"
+  - "FAIL: p010-bgra - overlay_amf failed for p010le+bgra (rc=8); 0052 is missing"
+  - "FAIL: nv12-rgba - overlay_amf failed for nv12+rgba (rc=8); 0052 is missing"
+  - "FAIL: nv12-bgra-offset - overlay_amf failed for nv12+bgra (rc=8); 0052 is missing"
+  - "FAIL: nv12-bgra-center - overlay_amf failed for nv12+bgra (rc=8); 0052 is missing"
+  - "FAIL: eof-pass - overlay_amf failed for nv12+bgra (rc=8); 0052 is missing"
+  - "FAIL: unsupported-main - expected Unsupported main input format error (rc=8); 0052 is missing"
+  - "FAIL: nv12-encode - vpp_amf + overlay_amf -> h264_amf failed (rc=8)"
+success_with_patch:
+  - "PASS: filter-present - overlay_amf filter is available"
+  - "PASS: nv12-bgra - overlay_amf nv12+bgra SSIM All=0.994525 (>= 0.99)"
+  - "PASS: p010-bgra - overlay_amf p010le+bgra SSIM All=0.993043 (>= 0.99)"
+  - "PASS: nv12-rgba - overlay_amf nv12+rgba SSIM All=0.994823 (>= 0.99)"
+  - "PASS: nv12-bgra-offset - overlay_amf nv12+bgra SSIM All=0.995188 (>= 0.99)"
+  - "PASS: nv12-bgra-center - overlay_amf nv12+bgra SSIM All=0.993690 (>= 0.99)"
+  - "PASS: eof-pass - overlay_amf nv12+bgra SSIM All=0.994596 (>= 0.99)"
+  - "PASS: unsupported-main - overlay_amf rejected yuv420p with Unsupported main input format"
+  - "PASS: nv12-encode - vpp_amf + overlay_amf -> h264_amf succeeded"
+notes:
+  - "MECHANISM: adds a D3D11 compute filter (vf_overlay_amf.c) that compiles two
+     HLSL cs_5_0 shaders at init via d3dcompiler_47.dll and blends bgra/rgba
+     overlays directly onto nv12 or p010 AMF DX11 textures using BT.601, BT.709,
+     or BT.2020 limited- or full-range RGB-to-YUV conversion with 2x2
+     alpha-weighted chroma blending. Output textures are allocated with
+     D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_SHADER_RESOURCE and wrapped back
+     into AMFSurface via CreateSurfaceFromDX11Native without loading OpenCL."
+  - "FEATURE DETECTION: ErsatzTV detects this feature by checking for
+     `overlay_amf` in `ffmpeg -filters`. Without it, AMF overlays fall back to
+     software overlay."
+  - "SCOPE: Windows D3D11 AMF only (depends on amf and d3d11va); supports nv12
+     and p010 main surfaces with bgra and rgba overlay surfaces, x/y
+     expressions, and framesync options (eof_action, shortest, repeatlast).
+     Planar yuv420p main surfaces are rejected."
+last_verified:
+  version: n9.1
+  date: 2026-12-11
+  builds:
+    without_patch: n9.1-etv.dev.acf39f08
+    with_patch:
+      - n9.1-etv.dev.acf39f08 + 0051 + 0052    # local win64 build
+  how: >-
+    Reproducer on Windows 11 with AMD Radeon Pro WX 3200 (1002:6981, driver
+    31.0.21924.61, AMF 1.4.31), AMD Radeon Vega 6 APU (1002:15dd, driver
+    31.0.21927.4000, AMF 1.4.31), AMD Radeon RX 6600M (1002:73ff, driver
+    32.0.21045.5002, AMF 1.4.37), and AMD Radeon 680M (1002:1681, driver
+    32.0.21045.5002, AMF 1.4.37): without_patch fails all 9 cases on all boxes
+    (exit 1); with_patch passes all 9 cases on all 4 GPUs (exit 0; SSIM
+    All=0.994525 for nv12-bgra, 0.993043 for p010-bgra, 0.994823 for nv12-rgba,
+    0.995188 for nv12-bgra-offset, 0.993690 for nv12-bgra-center, 0.994596 for
+    eof-pass; unsupported-main and nv12-encode pass). RDNA4 was not tested in
+    this pass. Software FATE was not run because vf_overlay_amf is a Windows
+    D3D11/AMF filter not exercised by software FATE.
+remove_when: "Upstream FFmpeg adds an AMF overlay filter supporting nv12 and p010"
