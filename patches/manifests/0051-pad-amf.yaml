@@ -1,0 +1,67 @@
+id: pad-amf
+patch: 0051-lavfi-vf_pad_amf-add-d3d11-pad-filter.patch
+based_on: n9.1
+status: local
+upstream:
+  issue: null
+  # Upstream n9.1 has no AMF pad filter.
+  commits: []
+dependencies:
+  - pad-videotoolbox          # context lines in configure, libavfilter/Makefile and allfilters.c
+platforms:
+  - windows-amf               # tested on Polaris (WX 3200), Vega 6 APU, and RDNA2 (RX 6600M, Radeon 680M)
+reproducer: tests/pad-amf.sh
+samples: []                   # synthetic lavfi inputs
+failure_without_patch:
+  - "FAIL: filter-present - pad_amf filter is missing; 0051 is missing"
+  - "FAIL: nv12 - pad_amf failed for nv12 (rc=127); 0051 is missing"
+  - "FAIL: p010 - pad_amf failed for p010le (rc=127); 0051 is missing"
+  - "FAIL: p010-color - pad_amf failed for p010le (rc=127); 0051 is missing"
+  - "FAIL: nv12-offset - pad_amf failed for nv12 (rc=127); 0051 is missing"
+  - "FAIL: nv12-full-range - pad_amf failed for nv12 (rc=127); 0051 is missing"
+  - "FAIL: nv12-encode - vpp_amf + pad_amf -> h264_amf failed (rc=127)"
+success_with_patch:
+  - "PASS: filter-present - pad_amf filter is available"
+  - "PASS: nv12 - pad_amf nv12 (black, tv) SSIM All=1.000000 (>= 0.999)"
+  - "PASS: p010 - pad_amf p010le (black, tv) SSIM All=0.999997 (>= 0.999)"
+  - "PASS: p010-color - pad_amf p010le (red, tv) SSIM All=0.999988 (>= 0.99)"
+  - "PASS: nv12-offset - pad_amf nv12 (black, tv) SSIM All=1.000000 (>= 0.999)"
+  - "PASS: nv12-full-range - pad_amf nv12 (black, pc) SSIM All=1.000000 (>= 0.999)"
+  - "PASS: nv12-encode - vpp_amf + pad_amf -> h264_amf succeeded"
+notes:
+  - "MECHANISM: adds a D3D11 compute filter (vf_pad_amf.c) that compiles two
+     HLSL cs_5_0 shaders at init via d3dcompiler_47.dll and operates directly on
+     the ID3D11Texture2D backing an AMF DX11 surface. Output textures are
+     allocated with D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_SHADER_RESOURCE and
+     wrapped back into AMFSurface via CreateSurfaceFromDX11Native without
+     loading OpenCL. Border colors are converted using BT.601, BT.709, or
+     BT.2020 limited- or full-range coefficients for both 8-bit nv12 and 10-bit
+     p010."
+  - "WHY NOT AMFVideoConverter: AMFVideoConverter's FillColor property ignores
+     COLOR_PROFILE and OUTPUT_COLOR_RANGE and always converts RGB via full-range
+     BT.601 (writing Y=0 on limited-range streams and U=V=514 on P010), and
+     older AMF runtimes omit P010 from AMFVideoConverter capabilities."
+  - "FEATURE DETECTION: ErsatzTV detects this feature by checking for `pad_amf`
+     in `ffmpeg -filters`. Without it, AMF padding falls back to software pad."
+  - "SCOPE: Windows D3D11 AMF only (depends on amf and d3d11va); supports nv12
+     and p010 AMF surfaces with standard pad options (w/width, h/height, x, y,
+     color, aspect)."
+last_verified:
+  version: n9.1
+  date: 2026-12-11
+  builds:
+    without_patch: n9.1-etv.dev.acf39f08
+    with_patch:
+      - n9.1-etv.dev.acf39f08 + 0051           # local win64 build
+  how: >-
+    Reproducer on Windows 11 with AMD Radeon Pro WX 3200 (1002:6981, driver
+    31.0.21924.61, AMF 1.4.31), AMD Radeon Vega 6 APU (1002:15dd, driver
+    31.0.21927.4000, AMF 1.4.31), AMD Radeon RX 6600M (1002:73ff, driver
+    32.0.21045.5002, AMF 1.4.37), and AMD Radeon 680M (1002:1681, driver
+    32.0.21045.5002, AMF 1.4.37): without_patch fails all 7 cases on all boxes
+    (exit 1); with_patch passes all 7 cases on all 4 GPUs (exit 0; SSIM
+    All=1.000000 for nv12, nv12-offset, and nv12-full-range; 0.999997 for p010;
+    0.999988 for p010-color; nv12-encode passes). RDNA4 was not tested in this
+    pass. Software FATE was not run because vf_pad_amf is a Windows D3D11/AMF
+    filter not exercised by software FATE.
+remove_when: "Upstream FFmpeg adds an AMF pad filter supporting nv12 and p010"

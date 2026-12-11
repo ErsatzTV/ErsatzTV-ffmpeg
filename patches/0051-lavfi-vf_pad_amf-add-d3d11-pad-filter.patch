@@ -1,0 +1,890 @@
+Add pad_amf hardware video filter using D3D11 compute shaders.
+
+Upstream FFmpeg has no AMF pad filter, and AMFVideoConverter's built-in
+FillColor always converts RGB using full-range BT.601 regardless of the
+configured color profile or range, producing illegal footroom black on
+limited-range streams and off-center chroma on P010. Padding AMF surfaces
+therefore requires downloading to system memory, running software pad, and
+re-uploading.
+
+This adds pad_amf with standard pad options (w/width, h/height, x, y,
+color, aspect) supporting 8-bit nv12 and 10-bit p010 AMF DX11 surfaces.
+Each frame runs a D3D11 compute shader (compiled at init via
+d3dcompiler_47.dll) directly on the underlying ID3D11Texture2D planes,
+converting the border color with BT.601, BT.709, or BT.2020 limited- or
+full-range coefficients and wrapping the output texture back into an
+AMFSurface via CreateSurfaceFromDX11Native without loading OpenCL.
+
+diff --git a/configure b/configure
+--- a/configure
++++ b/configure
+@@ -4259,6 +4259,7 @@ xstack_qsv_filter_deps="libmfx"
+ xstack_qsv_filter_select="qsvvpp"
+ pad_vaapi_filter_deps="vaapi_1"
+ pad_videotoolbox_filter_deps="metal corevideo videotoolbox"
++pad_amf_filter_deps="amf d3d11va"
+ drawbox_vaapi_filter_deps="vaapi_1"
+ whisper_filter_deps="whisper"
+ 
+diff --git a/libavfilter/Makefile b/libavfilter/Makefile
+--- a/libavfilter/Makefile
++++ b/libavfilter/Makefile
+@@ -606,6 +606,7 @@ OBJS-$(CONFIG_PAD_VAAPI_FILTER)              += vf_pad_vaapi.o vaapi_vpp.o
+ OBJS-$(CONFIG_PAD_VIDEOTOOLBOX_FILTER)       += vf_pad_videotoolbox.o \
+                                                 metal/vf_pad_videotoolbox.metallib.o \
+                                                 metal/utils.o
++OBJS-$(CONFIG_PAD_AMF_FILTER)                += vf_pad_amf.o
+ OBJS-$(CONFIG_DRAWBOX_VAAPI_FILTER)          += vf_drawbox_vaapi.o vaapi_vpp.o
+ 
+ OBJS-$(CONFIG_ALLRGB_FILTER)                 += vsrc_testsrc.o
+diff --git a/libavfilter/allfilters.c b/libavfilter/allfilters.c
+--- a/libavfilter/allfilters.c
++++ b/libavfilter/allfilters.c
+@@ -565,6 +565,7 @@ extern const FFFilter ff_vf_vstack_qsv;
+ extern const FFFilter ff_vf_xstack_qsv;
+ extern const FFFilter ff_vf_pad_vaapi;
+ extern const FFFilter ff_vf_pad_videotoolbox;
++extern const FFFilter ff_vf_pad_amf;
+ extern const FFFilter ff_vf_drawbox_vaapi;
+ 
+ extern const FFFilter ff_vsrc_allrgb;
+diff --git a/libavfilter/vf_pad_amf.c b/libavfilter/vf_pad_amf.c
+new file mode 100644
+--- /dev/null
++++ b/libavfilter/vf_pad_amf.c
+@@ -0,0 +1,835 @@
++/*
++ * This file is part of FFmpeg.
++ *
++ * FFmpeg is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * FFmpeg is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with FFmpeg; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
++ */
++
++#define COBJMACROS
++#define WIN32_LEAN_AND_MEAN
++
++#include <float.h>
++#include <math.h>
++#include <stdint.h>
++#include <string.h>
++#include <windows.h>
++#include <d3d11.h>
++#include <d3dcompiler.h>
++
++#include "AMF/core/Context.h"
++#include "AMF/core/Plane.h"
++#include "AMF/core/Surface.h"
++
++#include "libavutil/common.h"
++#include "libavutil/eval.h"
++#include "libavutil/hwcontext.h"
++#include "libavutil/hwcontext_amf.h"
++#include "libavutil/mem.h"
++#include "libavutil/opt.h"
++#include "libavutil/pixdesc.h"
++
++#include "avfilter.h"
++#include "filters.h"
++#include "video.h"
++
++typedef HRESULT (WINAPI *PFN_D3DCOMPILE)(
++    LPCVOID pSrcData, SIZE_T SrcDataSize, LPCSTR pSourceName,
++    const D3D_SHADER_MACRO *pDefines, ID3DInclude *pInclude,
++    LPCSTR pEntrypoint, LPCSTR pTarget, UINT Flags1, UINT Flags2,
++    ID3DBlob **ppCode, ID3DBlob **ppErrorMsgs);
++
++static const char pad_amf_hlsl[] =
++"cbuffer PadParams : register(b0) {\n"
++"    int2   offset;\n"
++"    int2   src_offset;\n"
++"    int2   src_size;\n"
++"    int2   dst_size;\n"
++"    float4 fill_color;\n"
++"};\n"
++"Texture2D<float>    srcY  : register(t0);\n"
++"RWTexture2D<float>  dstY  : register(u0);\n"
++"Texture2D<float2>   srcUV : register(t0);\n"
++"RWTexture2D<float2> dstUV : register(u0);\n"
++"[numthreads(16, 16, 1)]\n"
++"void cs_pad_y(uint3 tid : SV_DispatchThreadID) {\n"
++"    int2 pos = int2(tid.xy);\n"
++"    if (pos.x >= dst_size.x || pos.y >= dst_size.y) return;\n"
++"    int2 sp = pos - offset;\n"
++"    if (sp.x >= 0 && sp.x < src_size.x && sp.y >= 0 && sp.y < src_size.y)\n"
++"        dstY[pos] = srcY.Load(int3(sp + src_offset, 0));\n"
++"    else\n"
++"        dstY[pos] = fill_color.x;\n"
++"}\n"
++"[numthreads(16, 16, 1)]\n"
++"void cs_pad_uv(uint3 tid : SV_DispatchThreadID) {\n"
++"    int2 pos = int2(tid.xy);\n"
++"    if (pos.x >= dst_size.x || pos.y >= dst_size.y) return;\n"
++"    int2 sp = pos - offset;\n"
++"    if (sp.x >= 0 && sp.x < src_size.x && sp.y >= 0 && sp.y < src_size.y)\n"
++"        dstUV[pos] = srcUV.Load(int3(sp + src_offset, 0));\n"
++"    else\n"
++"        dstUV[pos] = fill_color.xy;\n"
++"}\n";
++
++typedef struct PadAmfParams {
++    int32_t offset[2];
++    int32_t src_offset[2];
++    int32_t src_size[2];
++    int32_t dst_size[2];
++    float   fill_color[4];
++} PadAmfParams;
++
++typedef struct PadAmfSurfaceRef {
++    AMFSurface  *surface;
++    AVBufferRef *device_ref;
++} PadAmfSurfaceRef;
++
++static const char *const var_names[] = {
++    "in_w",  "iw",
++    "in_h",  "ih",
++    "out_w", "ow",
++    "out_h", "oh",
++    "x",
++    "y",
++    "a",
++    "sar",
++    "dar",
++    "hsub",
++    "vsub",
++    NULL
++};
++
++enum {
++    VAR_IN_W,
++    VAR_IW,
++    VAR_IN_H,
++    VAR_IH,
++    VAR_OUT_W,
++    VAR_OW,
++    VAR_OUT_H,
++    VAR_OH,
++    VAR_X,
++    VAR_Y,
++    VAR_A,
++    VAR_SAR,
++    VAR_DAR,
++    VAR_HSUB,
++    VAR_VSUB,
++    VARS_NB
++};
++
++typedef struct PadAmfContext {
++    const AVClass *class;
++
++    char *w_expr;
++    char *h_expr;
++    char *x_expr;
++    char *y_expr;
++    uint8_t rgba_color[4];
++    AVRational aspect;
++
++    int w, h;
++    int x, y;
++    enum AVPixelFormat sw_format;
++    const AVPixFmtDescriptor *desc;
++
++    AVBufferRef *amf_device_ref;
++    AVBufferRef *hwframes_out_ref;
++    AVAMFDeviceContext *amf_device_ctx;
++
++    HMODULE d3dcompiler_dll;
++    ID3D11Device *d3d11_device;
++    ID3D11DeviceContext *d3d11_context;
++    ID3D11ComputeShader *cs_y;
++    ID3D11ComputeShader *cs_uv;
++    ID3D11Buffer *cbuffer;
++} PadAmfContext;
++
++static void pad_amf_free_surface(void *opaque, uint8_t *data)
++{
++    PadAmfSurfaceRef *ref = (PadAmfSurfaceRef *)opaque;
++
++    if (ref->surface)
++        ref->surface->pVtbl->Release(ref->surface);
++    av_buffer_unref(&ref->device_ref);
++    av_free(ref);
++}
++
++static av_cold void pad_amf_release_d3d11(PadAmfContext *s)
++{
++    if (s->cbuffer) {
++        ID3D11Buffer_Release(s->cbuffer);
++        s->cbuffer = NULL;
++    }
++    if (s->cs_y) {
++        ID3D11ComputeShader_Release(s->cs_y);
++        s->cs_y = NULL;
++    }
++    if (s->cs_uv) {
++        ID3D11ComputeShader_Release(s->cs_uv);
++        s->cs_uv = NULL;
++    }
++    if (s->d3d11_context) {
++        ID3D11DeviceContext_Release(s->d3d11_context);
++        s->d3d11_context = NULL;
++    }
++    s->d3d11_device = NULL;
++}
++
++static av_cold void pad_amf_uninit(AVFilterContext *ctx)
++{
++    PadAmfContext *s = ctx->priv;
++
++    pad_amf_release_d3d11(s);
++    if (s->d3dcompiler_dll) {
++        FreeLibrary(s->d3dcompiler_dll);
++        s->d3dcompiler_dll = NULL;
++    }
++    av_buffer_unref(&s->hwframes_out_ref);
++    av_buffer_unref(&s->amf_device_ref);
++}
++
++static int pad_amf_compile_shader(AVFilterContext *ctx, PFN_D3DCOMPILE pD3DCompile,
++                                  const char *entry, ID3D11ComputeShader **out_cs)
++{
++    PadAmfContext *s = ctx->priv;
++    ID3DBlob *blob = NULL, *err_blob = NULL;
++    HRESULT hr;
++
++    hr = pD3DCompile(pad_amf_hlsl, sizeof(pad_amf_hlsl) - 1, "vf_pad_amf.hlsl",
++                     NULL, NULL, entry, "cs_5_0", 0, 0, &blob, &err_blob);
++    if (FAILED(hr)) {
++        av_log(ctx, AV_LOG_ERROR, "D3DCompile(%s) failed (0x%08lx): %s\n",
++               entry, (unsigned long)hr,
++               err_blob ? (const char *)ID3D10Blob_GetBufferPointer(err_blob) : "");
++        if (err_blob)
++            ID3D10Blob_Release(err_blob);
++        return AVERROR_EXTERNAL;
++    }
++    if (err_blob)
++        ID3D10Blob_Release(err_blob);
++
++    hr = ID3D11Device_CreateComputeShader(s->d3d11_device,
++                                          ID3D10Blob_GetBufferPointer(blob),
++                                          ID3D10Blob_GetBufferSize(blob),
++                                          NULL, out_cs);
++    ID3D10Blob_Release(blob);
++    if (FAILED(hr)) {
++        av_log(ctx, AV_LOG_ERROR, "CreateComputeShader(%s) failed (0x%08lx)\n",
++               entry, (unsigned long)hr);
++        return AVERROR_EXTERNAL;
++    }
++
++    return 0;
++}
++
++static int pad_amf_init_d3d11(AVFilterContext *ctx)
++{
++    PadAmfContext *s = ctx->priv;
++    PFN_D3DCOMPILE pD3DCompile;
++    D3D11_BUFFER_DESC bd = { 0 };
++    HRESULT hr;
++    int ret;
++
++    s->d3d11_device = (ID3D11Device *)s->amf_device_ctx->context->pVtbl->GetDX11Device(
++        s->amf_device_ctx->context, AMF_DX11_0);
++    if (!s->d3d11_device) {
++        av_log(ctx, AV_LOG_ERROR, "AMF context has no D3D11 device\n");
++        return AVERROR(ENOSYS);
++    }
++
++    ID3D11Device_GetImmediateContext(s->d3d11_device, &s->d3d11_context);
++    if (!s->d3d11_context)
++        return AVERROR_EXTERNAL;
++
++    if (!s->d3dcompiler_dll) {
++        s->d3dcompiler_dll = LoadLibraryA("d3dcompiler_47.dll");
++        if (!s->d3dcompiler_dll) {
++            av_log(ctx, AV_LOG_ERROR, "Failed to load d3dcompiler_47.dll\n");
++            return AVERROR(ENOSYS);
++        }
++    }
++
++    pD3DCompile = (PFN_D3DCOMPILE)GetProcAddress(s->d3dcompiler_dll, "D3DCompile");
++    if (!pD3DCompile) {
++        av_log(ctx, AV_LOG_ERROR, "D3DCompile not found in d3dcompiler_47.dll\n");
++        return AVERROR(ENOSYS);
++    }
++
++    ret = pad_amf_compile_shader(ctx, pD3DCompile, "cs_pad_y", &s->cs_y);
++    if (ret < 0)
++        return ret;
++
++    ret = pad_amf_compile_shader(ctx, pD3DCompile, "cs_pad_uv", &s->cs_uv);
++    if (ret < 0)
++        return ret;
++
++    bd.ByteWidth      = sizeof(PadAmfParams);
++    bd.Usage          = D3D11_USAGE_DYNAMIC;
++    bd.BindFlags      = D3D11_BIND_CONSTANT_BUFFER;
++    bd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
++    hr = ID3D11Device_CreateBuffer(s->d3d11_device, &bd, NULL, &s->cbuffer);
++    if (FAILED(hr)) {
++        av_log(ctx, AV_LOG_ERROR, "CreateBuffer failed (0x%08lx)\n", (unsigned long)hr);
++        return AVERROR_EXTERNAL;
++    }
++
++    return 0;
++}
++
++static int eval_expr(AVFilterContext *ctx)
++{
++    PadAmfContext *s = ctx->priv;
++    AVFilterLink *inlink = ctx->inputs[0];
++    const AVPixFmtDescriptor *desc = s->desc;
++    double var_values[VARS_NB], res;
++    const char *expr;
++    int ret;
++
++    var_values[VAR_IN_W]  = var_values[VAR_IW] = inlink->w;
++    var_values[VAR_IN_H]  = var_values[VAR_IH] = inlink->h;
++    var_values[VAR_OUT_W] = var_values[VAR_OW] = NAN;
++    var_values[VAR_OUT_H] = var_values[VAR_OH] = NAN;
++    var_values[VAR_A]     = (double)inlink->w / inlink->h;
++    var_values[VAR_SAR]   = inlink->sample_aspect_ratio.num ?
++                            (double)inlink->sample_aspect_ratio.num /
++                            inlink->sample_aspect_ratio.den : 1.0;
++    var_values[VAR_DAR]   = var_values[VAR_A] * var_values[VAR_SAR];
++    var_values[VAR_HSUB]  = 1 << desc->log2_chroma_w;
++    var_values[VAR_VSUB]  = 1 << desc->log2_chroma_h;
++
++    ret = av_expr_parse_and_eval(&res, (expr = s->w_expr), var_names, var_values,
++                                 NULL, NULL, NULL, NULL, NULL, 0, ctx);
++    if (ret < 0)
++        goto fail;
++    s->w = (int)res;
++    if (s->w < 0) {
++        av_log(ctx, AV_LOG_ERROR, "Width expression is negative.\n");
++        return AVERROR(EINVAL);
++    }
++    var_values[VAR_OUT_W] = var_values[VAR_OW] = s->w;
++
++    ret = av_expr_parse_and_eval(&res, (expr = s->h_expr), var_names, var_values,
++                                 NULL, NULL, NULL, NULL, NULL, 0, ctx);
++    if (ret < 0)
++        goto fail;
++    s->h = (int)res;
++    if (s->h < 0) {
++        av_log(ctx, AV_LOG_ERROR, "Height expression is negative.\n");
++        return AVERROR(EINVAL);
++    }
++    if (!s->h)
++        s->h = inlink->h;
++    var_values[VAR_OUT_H] = var_values[VAR_OH] = s->h;
++
++    ret = av_expr_parse_and_eval(&res, (expr = s->w_expr), var_names, var_values,
++                                 NULL, NULL, NULL, NULL, NULL, 0, ctx);
++    if (ret < 0)
++        goto fail;
++    s->w = (int)res;
++    if (s->w < 0) {
++        av_log(ctx, AV_LOG_ERROR, "Width expression is negative.\n");
++        return AVERROR(EINVAL);
++    }
++    if (!s->w)
++        s->w = inlink->w;
++    var_values[VAR_OUT_W] = var_values[VAR_OW] = s->w;
++
++    if (s->aspect.num && s->aspect.den) {
++        AVRational dar = av_mul_q((AVRational){ s->w, s->h },
++                                  inlink->sample_aspect_ratio.num ?
++                                  inlink->sample_aspect_ratio : (AVRational){ 1, 1 });
++        if (av_cmp_q(dar, s->aspect) < 0)
++            s->w = av_rescale(s->h, s->aspect.num, s->aspect.den);
++        else
++            s->h = av_rescale(s->w, s->aspect.den, s->aspect.num);
++        var_values[VAR_OUT_W] = var_values[VAR_OW] = s->w;
++        var_values[VAR_OUT_H] = var_values[VAR_OH] = s->h;
++    }
++
++    ret = av_expr_parse_and_eval(&res, (expr = s->x_expr), var_names, var_values,
++                                 NULL, NULL, NULL, NULL, NULL, 0, ctx);
++    if (ret < 0)
++        goto fail;
++    s->x = (int)res;
++
++    ret = av_expr_parse_and_eval(&res, (expr = s->y_expr), var_names, var_values,
++                                 NULL, NULL, NULL, NULL, NULL, 0, ctx);
++    if (ret < 0)
++        goto fail;
++    s->y = (int)res;
++
++    if (s->x < 0 || s->x + inlink->w > s->w)
++        s->x = (s->w - inlink->w) / 2;
++    if (s->y < 0 || s->y + inlink->h > s->h)
++        s->y = (s->h - inlink->h) / 2;
++
++    s->w &= ~((1 << desc->log2_chroma_w) - 1);
++    s->h &= ~((1 << desc->log2_chroma_h) - 1);
++    s->x &= ~((1 << desc->log2_chroma_w) - 1);
++    s->y &= ~((1 << desc->log2_chroma_h) - 1);
++
++    if (s->w < inlink->w || s->h < inlink->h) {
++        av_log(ctx, AV_LOG_ERROR,
++               "Padded dimensions (%dx%d) cannot be smaller than input (%dx%d)\n",
++               s->w, s->h, inlink->w, inlink->h);
++        return AVERROR(EINVAL);
++    }
++
++    return 0;
++
++fail:
++    av_log(ctx, AV_LOG_ERROR, "Error evaluating '%s'\n", expr);
++    return ret;
++}
++
++static int pad_amf_config_output(AVFilterLink *outlink)
++{
++    AVFilterContext *ctx = outlink->src;
++    PadAmfContext *s = ctx->priv;
++    AVFilterLink *inlink = ctx->inputs[0];
++    FilterLink *inl = ff_filter_link(inlink);
++    FilterLink *outl = ff_filter_link(outlink);
++    AVHWFramesContext *hw_frame_ctx_in;
++    AVHWFramesContext *hw_frame_ctx_out;
++    AVHWDeviceContext *hwdev_ctx;
++    int err;
++
++    if (!inl->hw_frames_ctx) {
++        av_log(ctx, AV_LOG_ERROR, "A hardware frames reference is required.\n");
++        return AVERROR(EINVAL);
++    }
++
++    hw_frame_ctx_in = (AVHWFramesContext *)inl->hw_frames_ctx->data;
++    s->sw_format = hw_frame_ctx_in->sw_format;
++    if (s->sw_format != AV_PIX_FMT_NV12 && s->sw_format != AV_PIX_FMT_P010) {
++        av_log(ctx, AV_LOG_ERROR, "Unsupported input format: %s\n",
++               av_get_pix_fmt_name(s->sw_format));
++        return AVERROR(ENOSYS);
++    }
++
++    s->desc = av_pix_fmt_desc_get(s->sw_format);
++    if (!s->desc)
++        return AVERROR(EINVAL);
++
++    err = eval_expr(ctx);
++    if (err < 0)
++        return err;
++
++    pad_amf_release_d3d11(s);
++    av_buffer_unref(&s->amf_device_ref);
++    av_buffer_unref(&s->hwframes_out_ref);
++
++    err = av_hwdevice_ctx_create_derived(&s->amf_device_ref, AV_HWDEVICE_TYPE_AMF,
++                                         hw_frame_ctx_in->device_ref, 0);
++    if (err < 0)
++        return err;
++
++    hwdev_ctx = (AVHWDeviceContext *)s->amf_device_ref->data;
++    s->amf_device_ctx = (AVAMFDeviceContext *)hwdev_ctx->hwctx;
++
++    err = pad_amf_init_d3d11(ctx);
++    if (err < 0)
++        return err;
++
++    outlink->w = s->w;
++    outlink->h = s->h;
++    outlink->sample_aspect_ratio = inlink->sample_aspect_ratio;
++
++    s->hwframes_out_ref = av_hwframe_ctx_alloc(s->amf_device_ref);
++    if (!s->hwframes_out_ref)
++        return AVERROR(ENOMEM);
++
++    hw_frame_ctx_out = (AVHWFramesContext *)s->hwframes_out_ref->data;
++    hw_frame_ctx_out->format    = AV_PIX_FMT_AMF_SURFACE;
++    hw_frame_ctx_out->sw_format = s->sw_format;
++    hw_frame_ctx_out->width     = outlink->w;
++    hw_frame_ctx_out->height    = outlink->h;
++
++    err = av_hwframe_ctx_init(s->hwframes_out_ref);
++    if (err < 0) {
++        av_log(ctx, AV_LOG_ERROR,
++               "Failed to init AMF frame context: %s\n", av_err2str(err));
++        return err;
++    }
++
++    av_buffer_unref(&outl->hw_frames_ctx);
++    outl->hw_frames_ctx = av_buffer_ref(s->hwframes_out_ref);
++    if (!outl->hw_frames_ctx)
++        return AVERROR(ENOMEM);
++
++    return 0;
++}
++
++static void rgb_to_yuv_norm(const uint8_t rgba[4], enum AVColorSpace colorspace,
++                            int full_range, int is_10bit,
++                            float *out_y, float *out_u, float *out_v)
++{
++    double kr, kb, kg;
++    double r = rgba[0] / 255.0;
++    double g = rgba[1] / 255.0;
++    double b = rgba[2] / 255.0;
++    double y, u, v;
++
++    switch (colorspace) {
++    case AVCOL_SPC_BT470BG:
++    case AVCOL_SPC_SMPTE170M:
++        kr = 0.299;
++        kb = 0.114;
++        break;
++    case AVCOL_SPC_BT2020_NCL:
++    case AVCOL_SPC_BT2020_CL:
++        kr = 0.2627;
++        kb = 0.0593;
++        break;
++    default:
++        kr = 0.2126;
++        kb = 0.0722;
++        break;
++    }
++    kg = 1.0 - kr - kb;
++
++    y = kr * r + kg * g + kb * b;
++    u = 0.5 * (b - y) / (1.0 - kb);
++    v = 0.5 * (r - y) / (1.0 - kr);
++
++    if (is_10bit) {
++        int y10, u10, v10;
++        if (full_range) {
++            y10 = av_clip((int)lrint(y * 1023.0), 0, 1023);
++            u10 = av_clip((int)lrint(512.0 + u * 1023.0), 0, 1023);
++            v10 = av_clip((int)lrint(512.0 + v * 1023.0), 0, 1023);
++        } else {
++            y10 = av_clip((int)lrint(64.0 + y * 876.0), 0, 1023);
++            u10 = av_clip((int)lrint(512.0 + u * 896.0), 0, 1023);
++            v10 = av_clip((int)lrint(512.0 + v * 896.0), 0, 1023);
++        }
++        *out_y = (float)(y10 << 6) / 65535.0f;
++        *out_u = (float)(u10 << 6) / 65535.0f;
++        *out_v = (float)(v10 << 6) / 65535.0f;
++    } else {
++        int y8, u8, v8;
++        if (full_range) {
++            y8 = av_clip_uint8((int)lrint(y * 255.0));
++            u8 = av_clip_uint8((int)lrint(128.0 + u * 255.0));
++            v8 = av_clip_uint8((int)lrint(128.0 + v * 255.0));
++        } else {
++            y8 = av_clip_uint8((int)lrint(16.0 + y * 219.0));
++            u8 = av_clip_uint8((int)lrint(128.0 + u * 224.0));
++            v8 = av_clip_uint8((int)lrint(128.0 + v * 224.0));
++        }
++        *out_y = (float)y8 / 255.0f;
++        *out_u = (float)u8 / 255.0f;
++        *out_v = (float)v8 / 255.0f;
++    }
++}
++
++static int pad_amf_update_cbuffer(PadAmfContext *s, const PadAmfParams *params)
++{
++    D3D11_MAPPED_SUBRESOURCE mapped;
++    HRESULT hr;
++
++    hr = ID3D11DeviceContext_Map(s->d3d11_context, (ID3D11Resource *)s->cbuffer,
++                                 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped);
++    if (FAILED(hr))
++        return AVERROR_EXTERNAL;
++    memcpy(mapped.pData, params, sizeof(*params));
++    ID3D11DeviceContext_Unmap(s->d3d11_context, (ID3D11Resource *)s->cbuffer, 0);
++    return 0;
++}
++
++static int pad_amf_filter_frame(AVFilterLink *inlink, AVFrame *in)
++{
++    AVFilterContext *ctx = inlink->dst;
++    PadAmfContext *s = ctx->priv;
++    AVFilterLink *outlink = ctx->outputs[0];
++    AMFSurface *in_surf = (AMFSurface *)in->data[0];
++    AMFSurface *out_surf = NULL;
++    AMFPlane *plane_y, *plane_uv;
++    ID3D11Texture2D *in_tex = NULL, *out_tex = NULL;
++    ID3D11ShaderResourceView *srv_y = NULL, *srv_uv = NULL;
++    ID3D11UnorderedAccessView *uav_y = NULL, *uav_uv = NULL;
++    AVFrame *out = NULL;
++    PadAmfSurfaceRef *sref = NULL;
++    int is_10bit = (s->sw_format == AV_PIX_FMT_P010);
++    DXGI_FORMAT tex_fmt = is_10bit ? DXGI_FORMAT_P010 : DXGI_FORMAT_NV12;
++    DXGI_FORMAT y_fmt   = is_10bit ? DXGI_FORMAT_R16_UNORM : DXGI_FORMAT_R8_UNORM;
++    DXGI_FORMAT uv_fmt  = is_10bit ? DXGI_FORMAT_R16G16_UNORM : DXGI_FORMAT_R8G8_UNORM;
++    D3D11_TEXTURE2D_DESC td = { 0 };
++    D3D11_SHADER_RESOURCE_VIEW_DESC srvd = { 0 };
++    D3D11_UNORDERED_ACCESS_VIEW_DESC uavd = { 0 };
++    PadAmfParams params;
++    float fill_y, fill_u, fill_v;
++    AMF_RESULT res;
++    HRESULT hr;
++    int ret = 0;
++
++    if (s->w == in->width && s->h == in->height && s->x == 0 && s->y == 0) {
++        av_buffer_unref(&in->hw_frames_ctx);
++        in->hw_frames_ctx = av_buffer_ref(s->hwframes_out_ref);
++        if (!in->hw_frames_ctx) {
++            av_frame_free(&in);
++            return AVERROR(ENOMEM);
++        }
++        return ff_filter_frame(outlink, in);
++    }
++
++    if (!in_surf) {
++        ret = AVERROR(EINVAL);
++        goto fail;
++    }
++
++    res = in_surf->pVtbl->Convert(in_surf, AMF_MEMORY_DX11);
++    if (res != AMF_OK) {
++        av_log(ctx, AV_LOG_ERROR, "Convert(AMF_MEMORY_DX11) failed with error %d\n", res);
++        ret = AVERROR_EXTERNAL;
++        goto fail;
++    }
++
++    plane_y  = in_surf->pVtbl->GetPlaneAt(in_surf, 0);
++    plane_uv = in_surf->pVtbl->GetPlaneAt(in_surf, 1);
++    if (!plane_y) {
++        ret = AVERROR_EXTERNAL;
++        goto fail;
++    }
++    in_tex = (ID3D11Texture2D *)plane_y->pVtbl->GetNative(plane_y);
++    if (!in_tex) {
++        ret = AVERROR_EXTERNAL;
++        goto fail;
++    }
++
++    td.Width              = outlink->w;
++    td.Height             = outlink->h;
++    td.MipLevels          = 1;
++    td.ArraySize          = 1;
++    td.Format             = tex_fmt;
++    td.SampleDesc.Count   = 1;
++    td.Usage              = D3D11_USAGE_DEFAULT;
++    td.BindFlags          = D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_SHADER_RESOURCE;
++    hr = ID3D11Device_CreateTexture2D(s->d3d11_device, &td, NULL, &out_tex);
++    if (FAILED(hr)) {
++        av_log(ctx, AV_LOG_ERROR, "CreateTexture2D failed (0x%08lx)\n", (unsigned long)hr);
++        ret = AVERROR_EXTERNAL;
++        goto fail;
++    }
++
++    srvd.ViewDimension       = D3D11_SRV_DIMENSION_TEXTURE2D;
++    srvd.Texture2D.MipLevels = 1;
++    srvd.Format              = y_fmt;
++    hr = ID3D11Device_CreateShaderResourceView(s->d3d11_device, (ID3D11Resource *)in_tex, &srvd, &srv_y);
++    if (FAILED(hr)) {
++        av_log(ctx, AV_LOG_ERROR, "CreateShaderResourceView(Y) failed (0x%08lx)\n", (unsigned long)hr);
++        ret = AVERROR_EXTERNAL;
++        goto fail;
++    }
++    srvd.Format = uv_fmt;
++    hr = ID3D11Device_CreateShaderResourceView(s->d3d11_device, (ID3D11Resource *)in_tex, &srvd, &srv_uv);
++    if (FAILED(hr)) {
++        av_log(ctx, AV_LOG_ERROR, "CreateShaderResourceView(UV) failed (0x%08lx)\n", (unsigned long)hr);
++        ret = AVERROR_EXTERNAL;
++        goto fail;
++    }
++
++    uavd.ViewDimension = D3D11_UAV_DIMENSION_TEXTURE2D;
++    uavd.Format        = y_fmt;
++    hr = ID3D11Device_CreateUnorderedAccessView(s->d3d11_device, (ID3D11Resource *)out_tex, &uavd, &uav_y);
++    if (FAILED(hr)) {
++        av_log(ctx, AV_LOG_ERROR, "CreateUnorderedAccessView(Y) failed (0x%08lx)\n", (unsigned long)hr);
++        ret = AVERROR_EXTERNAL;
++        goto fail;
++    }
++    uavd.Format = uv_fmt;
++    hr = ID3D11Device_CreateUnorderedAccessView(s->d3d11_device, (ID3D11Resource *)out_tex, &uavd, &uav_uv);
++    if (FAILED(hr)) {
++        av_log(ctx, AV_LOG_ERROR, "CreateUnorderedAccessView(UV) failed (0x%08lx)\n", (unsigned long)hr);
++        ret = AVERROR_EXTERNAL;
++        goto fail;
++    }
++
++    rgb_to_yuv_norm(s->rgba_color, in->colorspace,
++                    in->color_range == AVCOL_RANGE_JPEG, is_10bit,
++                    &fill_y, &fill_u, &fill_v);
++
++    if (s->amf_device_ctx->lock)
++        s->amf_device_ctx->lock(s->amf_device_ctx->lock_ctx);
++
++    {
++        ID3D11ShaderResourceView *null_srv = NULL;
++        ID3D11UnorderedAccessView *null_uav = NULL;
++        int uv_off_x = plane_uv ? (int)plane_uv->pVtbl->GetOffsetX(plane_uv) : (int)plane_y->pVtbl->GetOffsetX(plane_y) / 2;
++        int uv_off_y = plane_uv ? (int)plane_uv->pVtbl->GetOffsetY(plane_uv) : (int)plane_y->pVtbl->GetOffsetY(plane_y) / 2;
++
++        params.offset[0]     = s->x;
++        params.offset[1]     = s->y;
++        params.src_offset[0] = (int)plane_y->pVtbl->GetOffsetX(plane_y);
++        params.src_offset[1] = (int)plane_y->pVtbl->GetOffsetY(plane_y);
++        params.src_size[0]   = in->width;
++        params.src_size[1]   = in->height;
++        params.dst_size[0]   = outlink->w;
++        params.dst_size[1]   = outlink->h;
++        params.fill_color[0] = fill_y;
++        params.fill_color[1] = 0.0f;
++        params.fill_color[2] = 0.0f;
++        params.fill_color[3] = 1.0f;
++        ret = pad_amf_update_cbuffer(s, &params);
++        if (ret == 0) {
++            ID3D11DeviceContext_CSSetConstantBuffers(s->d3d11_context, 0, 1, &s->cbuffer);
++            ID3D11DeviceContext_CSSetShader(s->d3d11_context, s->cs_y, NULL, 0);
++            ID3D11DeviceContext_CSSetShaderResources(s->d3d11_context, 0, 1, &srv_y);
++            ID3D11DeviceContext_CSSetUnorderedAccessViews(s->d3d11_context, 0, 1, &uav_y, NULL);
++            ID3D11DeviceContext_Dispatch(s->d3d11_context, (outlink->w + 15) / 16, (outlink->h + 15) / 16, 1);
++
++            params.offset[0]     = s->x >> 1;
++            params.offset[1]     = s->y >> 1;
++            params.src_offset[0] = uv_off_x;
++            params.src_offset[1] = uv_off_y;
++            params.src_size[0]   = AV_CEIL_RSHIFT(in->width, 1);
++            params.src_size[1]   = AV_CEIL_RSHIFT(in->height, 1);
++            params.dst_size[0]   = outlink->w >> 1;
++            params.dst_size[1]   = outlink->h >> 1;
++            params.fill_color[0] = fill_u;
++            params.fill_color[1] = fill_v;
++            ret = pad_amf_update_cbuffer(s, &params);
++            if (ret == 0) {
++                ID3D11DeviceContext_CSSetShader(s->d3d11_context, s->cs_uv, NULL, 0);
++                ID3D11DeviceContext_CSSetShaderResources(s->d3d11_context, 0, 1, &srv_uv);
++                ID3D11DeviceContext_CSSetUnorderedAccessViews(s->d3d11_context, 0, 1, &uav_uv, NULL);
++                ID3D11DeviceContext_Dispatch(s->d3d11_context, ((outlink->w >> 1) + 15) / 16, ((outlink->h >> 1) + 15) / 16, 1);
++            }
++
++            ID3D11DeviceContext_CSSetShaderResources(s->d3d11_context, 0, 1, &null_srv);
++            ID3D11DeviceContext_CSSetUnorderedAccessViews(s->d3d11_context, 0, 1, &null_uav, NULL);
++            ID3D11DeviceContext_Flush(s->d3d11_context);
++        }
++    }
++
++    if (s->amf_device_ctx->unlock)
++        s->amf_device_ctx->unlock(s->amf_device_ctx->lock_ctx);
++
++    if (ret < 0)
++        goto fail;
++
++    res = s->amf_device_ctx->context->pVtbl->CreateSurfaceFromDX11Native(
++        s->amf_device_ctx->context, out_tex, &out_surf, NULL);
++    if (res != AMF_OK || !out_surf) {
++        av_log(ctx, AV_LOG_ERROR, "CreateSurfaceFromDX11Native failed with error %d\n", res);
++        ret = AVERROR_EXTERNAL;
++        goto fail;
++    }
++    out_surf->pVtbl->SetFrameType(out_surf, in_surf->pVtbl->GetFrameType(in_surf));
++
++    out = av_frame_alloc();
++    if (!out) {
++        ret = AVERROR(ENOMEM);
++        goto fail;
++    }
++    ret = av_hwframe_get_buffer(s->hwframes_out_ref, out, 0);
++    if (ret < 0)
++        goto fail;
++
++    sref = av_mallocz(sizeof(*sref));
++    if (!sref) {
++        ret = AVERROR(ENOMEM);
++        goto fail;
++    }
++    sref->surface    = out_surf;
++    sref->device_ref = av_buffer_ref(s->amf_device_ref);
++    if (!sref->device_ref) {
++        av_free(sref);
++        ret = AVERROR(ENOMEM);
++        goto fail;
++    }
++    out->data[0] = (uint8_t *)out_surf;
++    out->buf[1]  = av_buffer_create((uint8_t *)out_surf, sizeof(AMFSurface),
++                                    pad_amf_free_surface, sref,
++                                    AV_BUFFER_FLAG_READONLY);
++    if (!out->buf[1]) {
++        av_buffer_unref(&sref->device_ref);
++        av_free(sref);
++        ret = AVERROR(ENOMEM);
++        goto fail;
++    }
++    out_surf = NULL;
++
++    ret = av_frame_copy_props(out, in);
++    if (ret < 0)
++        goto fail;
++
++    out->width  = outlink->w;
++    out->height = outlink->h;
++
++    ID3D11UnorderedAccessView_Release(uav_uv);
++    ID3D11UnorderedAccessView_Release(uav_y);
++    ID3D11ShaderResourceView_Release(srv_uv);
++    ID3D11ShaderResourceView_Release(srv_y);
++    ID3D11Texture2D_Release(out_tex);
++    av_frame_free(&in);
++    return ff_filter_frame(outlink, out);
++
++fail:
++    if (uav_uv) ID3D11UnorderedAccessView_Release(uav_uv);
++    if (uav_y)  ID3D11UnorderedAccessView_Release(uav_y);
++    if (srv_uv) ID3D11ShaderResourceView_Release(srv_uv);
++    if (srv_y)  ID3D11ShaderResourceView_Release(srv_y);
++    if (out_surf) out_surf->pVtbl->Release(out_surf);
++    if (out_tex)  ID3D11Texture2D_Release(out_tex);
++    av_frame_free(&in);
++    av_frame_free(&out);
++    return ret;
++}
++
++#define OFFSET(x) offsetof(PadAmfContext, x)
++#define FLAGS (AV_OPT_FLAG_FILTERING_PARAM | AV_OPT_FLAG_VIDEO_PARAM)
++static const AVOption pad_amf_options[] = {
++    { "width",  "set the pad area width",          OFFSET(w_expr),     AV_OPT_TYPE_STRING,   { .str = "iw" },    0, 0,       FLAGS },
++    { "w",      "set the pad area width",          OFFSET(w_expr),     AV_OPT_TYPE_STRING,   { .str = "iw" },    0, 0,       FLAGS },
++    { "height", "set the pad area height",         OFFSET(h_expr),     AV_OPT_TYPE_STRING,   { .str = "ih" },    0, 0,       FLAGS },
++    { "h",      "set the pad area height",         OFFSET(h_expr),     AV_OPT_TYPE_STRING,   { .str = "ih" },    0, 0,       FLAGS },
++    { "x",      "set the x offset for the input image position", OFFSET(x_expr), AV_OPT_TYPE_STRING, { .str = "0" }, 0, 0, FLAGS },
++    { "y",      "set the y offset for the input image position", OFFSET(y_expr), AV_OPT_TYPE_STRING, { .str = "0" }, 0, 0, FLAGS },
++    { "color",  "set the color of the padded area border", OFFSET(rgba_color), AV_OPT_TYPE_COLOR, { .str = "black" }, 0, 0, FLAGS },
++    { "aspect", "pad to fit an aspect instead of a resolution", OFFSET(aspect), AV_OPT_TYPE_RATIONAL, { .dbl = 0 }, 0, DBL_MAX, FLAGS },
++    { NULL },
++};
++
++AVFILTER_DEFINE_CLASS(pad_amf);
++
++static const AVFilterPad pad_amf_inputs[] = {
++    {
++        .name         = "default",
++        .type         = AVMEDIA_TYPE_VIDEO,
++        .filter_frame = &pad_amf_filter_frame,
++    },
++};
++
++static const AVFilterPad pad_amf_outputs[] = {
++    {
++        .name         = "default",
++        .type         = AVMEDIA_TYPE_VIDEO,
++        .config_props = &pad_amf_config_output,
++    },
++};
++
++const FFFilter ff_vf_pad_amf = {
++    .p.name         = "pad_amf",
++    .p.description  = NULL_IF_CONFIG_SMALL("Pad AMF frames using D3D11 compute"),
++    .p.priv_class   = &pad_amf_class,
++    .p.flags        = AVFILTER_FLAG_HWDEVICE,
++    .priv_size      = sizeof(PadAmfContext),
++    .uninit         = pad_amf_uninit,
++    FILTER_INPUTS(pad_amf_inputs),
++    FILTER_OUTPUTS(pad_amf_outputs),
++    FILTER_SINGLE_PIXFMT(AV_PIX_FMT_AMF_SURFACE),
++    .flags_internal = FF_FILTER_FLAG_HWFRAME_AWARE,
++};
