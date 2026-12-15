@@ -1,0 +1,62 @@
+ErsatzTV Next probes FFmpeg for encoders, decoders, filters and filter
+options directly, but feature listings cannot establish behavioral fixes
+(scheduling, timestamp handling, hardware surface lifetime, caption SEI
+and alignment fixes). Relying on exact version tokens breaks testing of
+newer releases, develop builds and PR CI builds before Next updates its
+pin.
+
+Add an -etv_capabilities exit option that prints a versioned JSON list
+of the behavioral capabilities present in this build.
+
+diff --git a/fftools/ffmpeg_opt.c b/fftools/ffmpeg_opt.c
+index 265bfba..4cd4422 100644
+--- a/fftools/ffmpeg_opt.c
++++ b/fftools/ffmpeg_opt.c
+@@ -162,6 +162,37 @@ static int show_hwaccels(void *optctx, const char *opt, const char *arg)
+     return 0;
+ }
+ 
++static int show_etv_capabilities(void *optctx, const char *opt, const char *arg)
++{
++    static const char *const capabilities[] = {
++        "paced_input_handles_sparse_subtitles",
++        "shortest_schedules_separate_inputs",
++        "qsv_decode_reliable",
++        "qsv_fixed_pool_d3d11_reliable",
++        "vaapi_hevc_surface_alignment",
++        "vaapi_libplacebo_tonemap_safe",
++        "skipped_picture_captions_reliable",
++        "videotoolbox_caption_sei_reliable",
++        "videotoolbox_hw_decode_fallback_reliable",
++        "amf_decode_reliable",
++        "amf_vpp_reliable",
++        "amf_hevc_metadata_reliable",
++        "cuda_pad_extended_formats",
++        "hw_overlay_honors_visible_size",
++        "vulkan_temporal_filter_lock_safe",
++        "scale_vulkan_honors_frame_size",
++        "rkmpp_forced_idr_exact",
++        "rkmpp_nv15_swscale_safe",
++    };
++
++    printf("{\n  \"schema_version\": 1,\n  \"capabilities\": [\n");
++    for (int i = 0; i < FF_ARRAY_ELEMS(capabilities); i++)
++        printf("    \"%s\"%s\n", capabilities[i],
++               i + 1 < FF_ARRAY_ELEMS(capabilities) ? "," : "");
++    printf("  ]\n}\n");
++    return 0;
++}
++
+ const char *opt_match_per_type_str(const SpecifierOptList *sol,
+                                    char mediatype)
+ {
+@@ -1949,6 +1980,9 @@ const OptionDef options[] = {
+     { "hwaccels",                   OPT_TYPE_FUNC,   OPT_EXIT | OPT_EXPERT,
+         { .func_arg = show_hwaccels },
+         "show available HW acceleration methods" },
++    { "etv_capabilities",           OPT_TYPE_FUNC,   OPT_EXIT | OPT_EXPERT,
++        { .func_arg = show_etv_capabilities },
++        "show ErsatzTV behavior capabilities as JSON" },
+     { "autorotate",                 OPT_TYPE_BOOL,   OPT_VIDEO | OPT_PERSTREAM | OPT_EXPERT | OPT_INPUT,
+         { .off = OFFSET(autorotate) },
+         "automatically insert correct rotate filters" },

@@ -31,6 +31,13 @@ done
     awk '$2 == "aac" { aac = 1 } $2 == "libfdk_aac" { fdk = 1 } END { exit !(aac && !fdk) }' ||
     fail "expected built-in aac and no libfdk_aac"
 
+caps=$("$bindir/ffmpeg" -hide_banner -etv_capabilities | tr -d '\r') ||
+    fail "etv_capabilities option failed"
+printf '%s\n' "$caps" | grep -q '"schema_version": 1' ||
+    fail "etv_capabilities missing schema_version 1"
+printf '%s\n' "$caps" | grep -q '"capabilities"' ||
+    fail "etv_capabilities missing capabilities list"
+
 # nv-codec-headers sets the nvenc driver floor; a fork header bump would silently drop older GPUs.
 # Keep in step with NVENCAPI_MIN_DRIVER in next's libnvidia-sys/src/nvenc.rs.
 if "$bindir/ffmpeg" -hide_banner -encoders | tr -d '\r' | grep -q ' h264_nvenc '; then

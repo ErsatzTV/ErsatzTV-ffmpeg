@@ -1,0 +1,37 @@
+id: etv-capabilities
+patch: 0053-fftools-ffmpeg-add-etv-capabilities-report.patch
+based_on: n9.1
+status: local
+upstream:
+  issue: null
+  # ErsatzTV-specific capability report for behavioral patches; not intended for upstream.
+  commits: []
+dependencies: []              # only patch to touch fftools/ffmpeg_opt.c; applies cleanly on n9.1
+platforms:
+  - all                       # verified on Linux x86_64; macOS and Windows verified by CI build
+reproducer: tests/etv-capabilities.sh
+samples: []                   # no media input needed
+failure_without_patch:
+  - "Unrecognized option 'etv_capabilities'."
+  - "FAIL: etv-capabilities - exited 8 (Unrecognized option 'etv_capabilities'.); 0053 is missing"
+success_with_patch:
+  - "PASS: etv-capabilities - schema_version 1 with all 18 capabilities"
+notes:
+  - "MECHANISM: adds an -etv_capabilities exit option (OPT_EXIT | OPT_EXPERT) to
+     fftools/ffmpeg_opt.c that prints a schema_version 1 JSON object listing the
+     named behavioral capabilities present in this build."
+  - "FEATURE DETECTION: ErsatzTV Next invokes `ffmpeg -hide_banner -etv_capabilities`
+     during startup probing and falls back cleanly on non-zero exit for stock builds
+     and older releases."
+last_verified:
+  version: n9.1
+  date: 2026-12-14
+  builds:
+    without_patch: stock n9.1 (Linux x86_64)
+    with_patch: n9.1 + 0001..0053 (Linux x86_64)
+  how: >
+    Ran patches/tests/etv-capabilities.sh on Linux x86_64 (failed on stock n9.1 with
+    exit 8, passed on patched build with all 18 capabilities) and verified
+    ersatztv-channel describe --probe resolves profile full on a dev version banner.
+    macOS, Windows, and full FATE sweep not run locally; covered by CI.
+remove_when: never (ErsatzTV-specific capability reporting)
