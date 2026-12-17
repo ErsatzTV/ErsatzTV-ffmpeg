@@ -40,6 +40,28 @@ last_verified:
     1028-1047 MiB to 799-800 MiB at 0.1 s; NVIDIA Quadro P620 CUDA VRAM dropped
     from 609 to 261 MiB (1080p30) and 1973 to 755 MiB (4K30) at 0.1 s with flat
     host RSS; Intel fixed-pool QSV 1080p60 completed 3/3 runs at 0.1/0.25/0.5 s
-    versus exit 244 (Can't allocate a surface) omitted. macOS and Windows not run
-    locally; CI covers compilation only.
+    versus exit 244 (Can't allocate a surface) omitted. Verified CI win64 build
+    (n9.1-etv.dev.e9d900d1) on Windows x86_64: all three reproducers passed
+    (19 capabilities, 0031 4 frames held, 9/9 video early-release cases at 0.1
+    and 0.25 s); software 1080p30 peak RAM dropped from 627-655 to 365 MiB at
+    0.1 s; AMD Radeon Vega 6 AMF (d3d11va + vpp_amf + h264_amf) 1080p30
+    completed 3/3 runs with dedicated VRAM dropping from 215 MiB (0.5 s) to
+    154-155 MiB (0.1 s) versus exit 69 (Static surface pool size exceeded)
+    omitted. Verified CI macos64 build (n9.1-etv.dev.e9d900d1) on macOS 15.8.3
+    x86_64: all three reproducers passed (19 capabilities, 0031 4 frames held,
+    9/9 video early-release cases at 0.1 and 0.25 s); software 1080p30 MaxRSS
+    dropped from 892-895 to 649-651 MiB at 0.1 s; VideoToolbox 1080p30
+    (scale_vt + h264_videotoolbox) completed 3/3 runs across all durations.
+    Verified CI macosarm64 build (n9.1-etv.dev.e9d900d1) on macOS 27.0.1 arm64
+    (Apple M1): all three reproducers passed (19 capabilities, 0031 4 frames
+    held, 9/9 video early-release cases at 0.1 and 0.25 s); VideoToolbox
+    1080p30 peak memory footprint dropped from 424-427 to 179 MiB at 0.1 s;
+    software 1080p30 peak footprint dropped from 771-775 to 517-518 MiB at
+    0.1 s. Verified CI linuxarm64 build (n9.1-etv.dev.e9d900d1) on Linux
+    aarch64: all three reproducers passed (19 capabilities, 0031 4 frames
+    held, 9/9 video early-release cases at 0.1 and 0.25 s); software 1080p30
+    peak RSS dropped from 792-795 to 534-535 MiB at 0.1 s; RKMPP 1080p30
+    (scale_rkrga + h264_rkmpp) completed 3/3 runs across all durations. All
+    five native targets (linux64, linuxarm64, win64, macos64, macosarm64)
+    verified on hardware.
 remove_when: "An equivalent upstream option for per-stream or video-only sync queue early release is present"
