@@ -1,0 +1,45 @@
+id: sync-queue-video-early-release
+patch: 0054-fftools-sync_queue-early-release-for-encoded-video.patch
+based_on: n9.1
+status: local
+upstream:
+  issue: null
+  commits: []
+dependencies:
+  - sync-queue-head-stream
+  - etv-capabilities
+platforms:
+  - all                       # fftools sync queue and options; platform-independent
+reproducer: tests/sync-queue-video-buf-duration.sh
+samples: []                   # the reproducer generates its inputs with lavfi
+failure_without_patch:
+  - "FAIL: trim-1.6s - exited 8 (Unrecognized option 'shortest_video_buf_duration'.)"
+  - "with global -shortest_buf_duration 0.500: trim-1.6s and trim-2.6s exit 234 (Could not open encoder before EOF), 1080p short-eof overshoots audio (1.64-3.71 s for 1.00 s video), and 1 fps low-fps truncates audio to 0.939 s"
+success_with_patch:
+  - "ALL PASSED (trim-1.6s, trim-2.6s, 5x short-eof 1.000/1.045 s, low-fps 4.000/4.032 s, queue-depth peak 4/9/16 frames at 0.1/0.25/0.5 s, frame-rate 24/1, default-unchanged, short-audio-enabled, separate-inputs-0031)"
+notes:
+  - "MECHANISM: with -shortest and a high-latency audio filter such as loudnorm sharing the video demuxer, sq_enc buffers ~3 s of uncompressed video frames (RAM or VRAM surfaces) before the first audio frame arrives. Lowering the global -shortest_buf_duration triggers overflow_heartbeat(), which injects synthetic timestamps into lagging streams and corrupts finish_stream() and apad termination."
+  - "FIX: add -shortest_video_buf_duration (OPT_TYPE_FLOAT, default 0 / disabled) and pass it through sch_sq_add_enc() to sq_early_release_buf() for encoded video streams in sq_enc under -shortest. In receive_for_stream(), when !st->finished and the stream's own queued span (st->head_ts - ts) reaches early_release_buf_us, release the tail frame without calling overflow_heartbeat() or altering any other stream's head_ts, sq->head_stream, sq_mux, or 0031 scheduling."
+  - "CONTRACT: intended for video-bounded / padded-audio pipelines (such as apad). Once a video frame is released early to the encoder it cannot be recalled, so if an unpadded audio stream ends earlier while delayed by filtering, video may extend past audio."
+  - "FEATURE DETECTION: advertises shortest_video_early_release in `ffmpeg -hide_banner -etv_capabilities` (19 capabilities total)."
+last_verified:
+  version: n9.1
+  date: 2026-12-17
+  builds:
+    without_patch: n9.1-etv.dev.d6e5370b
+    with_patch: n9.1 + 0001..0054 (Linux x86_64)
+  how: >-
+    Ran patches/tests/sync-queue-video-buf-duration.sh, patches/tests/etv-capabilities.sh,
+    and patches/tests/sync-queue-separate-inputs.sh on Linux x86_64: failed on
+    n9.1-etv.dev.d6e5370b (unrecognized option and missing capability; old global
+    -shortest_buf_duration 0.500 failed trim-1.6s, trim-2.6s, 1080p short-eof, and
+    low-fps), passed on patched build at 0.1, 0.25, and 0.5 s (4, 9, and 16 peak
+    queued video frames at 30 fps; 0031 separate-inputs 4 frames held). Ran
+    scripts/fate-sweep.sh on Linux x86_64: 6024 tests, 0 failed, 0 new failures.
+    Verified memory savings on Linux x86_64: software 1080p30 RSS dropped from
+    1028-1047 MiB to 799-800 MiB at 0.1 s; NVIDIA Quadro P620 CUDA VRAM dropped
+    from 609 to 261 MiB (1080p30) and 1973 to 755 MiB (4K30) at 0.1 s with flat
+    host RSS; Intel fixed-pool QSV 1080p60 completed 3/3 runs at 0.1/0.25/0.5 s
+    versus exit 244 (Can't allocate a surface) omitted. macOS and Windows not run
+    locally; CI covers compilation only.
+remove_when: "An equivalent upstream option for per-stream or video-only sync queue early release is present"

@@ -6,7 +6,7 @@ upstream:
   issue: null
   # ErsatzTV-specific capability report for behavioral patches; not intended for upstream.
   commits: []
-dependencies: []              # only patch to touch fftools/ffmpeg_opt.c; applies cleanly on n9.1
+dependencies: []              # applies cleanly on n9.1
 platforms:
   - all                       # verified on Linux x86_64; macOS and Windows verified by CI build
 reproducer: tests/etv-capabilities.sh

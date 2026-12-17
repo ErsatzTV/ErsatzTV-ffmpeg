@@ -2,7 +2,7 @@
 # Reproducer for 0053-fftools-ffmpeg-add-etv-capabilities-report.patch
 #
 # Checks that `ffmpeg -hide_banner -etv_capabilities` exits 0 and emits
-# schema_version 1 JSON containing all 18 named behavior capabilities.
+# schema_version 1 JSON containing all 19 named behavior capabilities.
 #
 # Usage: patches/tests/etv-capabilities.sh [ffmpeg]
 # Env:   FFMPEG=ffmpeg  TIMEOUT=15
@@ -31,6 +31,7 @@ expected_caps=(
     scale_vulkan_honors_frame_size
     rkmpp_forced_idr_exact
     rkmpp_nv15_swscale_safe
+    shortest_video_early_release
 )
 
 tmp=$(mktemp -d)

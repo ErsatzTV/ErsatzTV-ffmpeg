@@ -1,0 +1,203 @@
+With -shortest and a high-latency audio filter such as loudnorm sharing the
+video demuxer, the encoder sync queue holds ~3 s of uncompressed video frames
+(RAM or VRAM surfaces) while waiting for the first audio frame. Lowering the
+global -shortest_buf_duration injects synthetic heartbeats into lagging streams
+via overflow_heartbeat(), which breaks short trims, short clip EOF with apad,
+and low-FPS video.
+
+Add -shortest_video_buf_duration (default 0 / disabled) and report
+shortest_video_early_release via -etv_capabilities. When set with -shortest,
+encoded video streams in the encoder sync queue release their own tail frame
+once their queued span reaches the configured duration, without modifying
+overflow_heartbeat(), sq_mux, or any other stream's timestamps.
+
+diff --git a/fftools/ffmpeg.h b/fftools/ffmpeg.h
+index f518674..d246cce 100644
+--- a/fftools/ffmpeg.h
++++ b/fftools/ffmpeg.h
+@@ -181,6 +181,7 @@ typedef struct OptionsContext {
+     float mux_preload;
+     float mux_max_delay;
+     float shortest_buf_duration;
++    float shortest_video_buf_duration;
+     int shortest;
+     int bitexact;
+ 
+diff --git a/fftools/ffmpeg_mux_init.c b/fftools/ffmpeg_mux_init.c
+index 011519f..deb0a39 100644
+--- a/fftools/ffmpeg_mux_init.c
++++ b/fftools/ffmpeg_mux_init.c
+@@ -2197,7 +2197,8 @@ static int create_streams(Muxer *mux, const OptionsContext *o)
+ }
+ 
+ static int setup_sync_queues(Muxer *mux, AVFormatContext *oc,
+-                             int64_t buf_size_us, int shortest)
++                             int64_t buf_size_us, int64_t video_buf_size_us,
++                             int shortest)
+ {
+     OutputFile *of = &mux->of;
+     int nb_av_enc = 0, nb_audio_fs = 0, nb_interleaved = 0;
+@@ -2257,7 +2258,8 @@ static int setup_sync_queues(Muxer *mux, AVFormatContext *oc,
+ 
+             ret = sch_sq_add_enc(mux->sch, sq_idx, ms->sch_idx_enc,
+                                  shortest || ms->max_frames < INT64_MAX,
+-                                 ms->max_frames);
++                                 ms->max_frames,
++                                 (shortest && type == AVMEDIA_TYPE_VIDEO) ? video_buf_size_us : 0);
+             if (ret < 0)
+                 return ret;
+         }
+@@ -3788,6 +3790,8 @@ int of_open(const OptionsContext *o, const char *filename, Scheduler *sch)
+     }
+ 
+     err = setup_sync_queues(mux, oc, o->shortest_buf_duration * AV_TIME_BASE,
++                            o->shortest_video_buf_duration > 0.f ?
++                                (int64_t)(o->shortest_video_buf_duration * AV_TIME_BASE) : 0,
+                             o->shortest);
+     if (err < 0) {
+         av_log(mux, AV_LOG_FATAL, "Error setting up output sync queues\n");
+diff --git a/fftools/ffmpeg_opt.c b/fftools/ffmpeg_opt.c
+index 4cd4422..4aa6bc1 100644
+--- a/fftools/ffmpeg_opt.c
++++ b/fftools/ffmpeg_opt.c
+@@ -183,6 +183,7 @@ static int show_etv_capabilities(void *optctx, const char *opt, const char *arg)
+         "scale_vulkan_honors_frame_size",
+         "rkmpp_forced_idr_exact",
+         "rkmpp_nv15_swscale_safe",
++        "shortest_video_early_release",
+     };
+ 
+     printf("{\n  \"schema_version\": 1,\n  \"capabilities\": [\n");
+@@ -1730,6 +1731,9 @@ const OptionDef options[] = {
+     { "shortest_buf_duration",  OPT_TYPE_FLOAT, OPT_EXPERT | OPT_OFFSET | OPT_OUTPUT,
+         { .off = OFFSET(shortest_buf_duration) },
+         "maximum buffering duration (in seconds) for the -shortest option" },
++    { "shortest_video_buf_duration", OPT_TYPE_FLOAT, OPT_EXPERT | OPT_OFFSET | OPT_OUTPUT,
++        { .off = OFFSET(shortest_video_buf_duration) },
++        "early-release buffer (in seconds) for encoded video under -shortest (may exceed shorter unpadded audio)" },
+     { "bitexact",               OPT_TYPE_BOOL, OPT_EXPERT | OPT_OFFSET | OPT_OUTPUT | OPT_INPUT,
+         { .off = OFFSET(bitexact) },
+         "bitexact mode" },
+diff --git a/fftools/ffmpeg_sched.c b/fftools/ffmpeg_sched.c
+index 184c472..73e2912 100644
+--- a/fftools/ffmpeg_sched.c
++++ b/fftools/ffmpeg_sched.c
+@@ -931,7 +931,8 @@ int sch_add_sq_enc(Scheduler *sch, uint64_t buf_size_us, void *logctx)
+ }
+ 
+ int sch_sq_add_enc(Scheduler *sch, unsigned sq_idx, unsigned enc_idx,
+-                   int limiting, uint64_t max_frames)
++                   int limiting, uint64_t max_frames,
++                   int64_t early_release_buf_us)
+ {
+     SchSyncQueue *sq;
+     SchEnc *enc;
+@@ -959,6 +960,9 @@ int sch_sq_add_enc(Scheduler *sch, unsigned sq_idx, unsigned enc_idx,
+     if (max_frames != INT64_MAX)
+         sq_limit_frames(sq->sq, enc->sq_idx[1], max_frames);
+ 
++    if (early_release_buf_us > 0)
++        sq_early_release_buf(sq->sq, enc->sq_idx[1], early_release_buf_us);
++
+     return 0;
+ }
+ 
+diff --git a/fftools/ffmpeg_sched.h b/fftools/ffmpeg_sched.h
+index 952e56e..8a62384 100644
+--- a/fftools/ffmpeg_sched.h
++++ b/fftools/ffmpeg_sched.h
+@@ -328,7 +328,8 @@ int sch_add_enc(Scheduler *sch, SchThreadFunc func, void *ctx,
+  */
+ int sch_add_sq_enc(Scheduler *sch, uint64_t buf_size_us, void *logctx);
+ int sch_sq_add_enc(Scheduler *sch, unsigned sq_idx, unsigned enc_idx,
+-                   int limiting, uint64_t max_frames);
++                   int limiting, uint64_t max_frames,
++                   int64_t early_release_buf_us);
+ 
+ int sch_connect(Scheduler *sch, SchedulerNode src, SchedulerNode dst);
+ 
+diff --git a/fftools/sync_queue.c b/fftools/sync_queue.c
+index 86d9138..3f71e90 100644
+--- a/fftools/sync_queue.c
++++ b/fftools/sync_queue.c
+@@ -85,6 +85,7 @@ typedef struct SyncQueueStream {
+     uint64_t         samples_sent;
+     uint64_t         frames_max;
+     int              frame_samples;
++    int64_t          early_release_buf_us;
+ } SyncQueueStream;
+ 
+ struct SyncQueue {
+@@ -525,6 +526,7 @@ static int receive_for_stream(SyncQueue *sq, unsigned int stream_idx,
+         SyncQueueFrame peek;
+         int64_t ts;
+         int cmp = 1;
++        int early_release = 0;
+ 
+         if (st->finished)
+             nb_samples = FFMIN(nb_samples, st->samples_queued);
+@@ -537,11 +539,17 @@ static int receive_for_stream(SyncQueue *sq, unsigned int stream_idx,
+         if (ts != AV_NOPTS_VALUE && st_head)
+             cmp = av_compare_ts(ts, st->tb, st_head->head_ts, st_head->tb);
+ 
++        if (cmp > 0 && !st->finished && st->early_release_buf_us > 0 &&
++            ts != AV_NOPTS_VALUE && st->head_ts != AV_NOPTS_VALUE &&
++            ts < st->head_ts &&
++            av_rescale_q(st->head_ts - ts, st->tb, AV_TIME_BASE_Q) >= st->early_release_buf_us)
++            early_release = 1;
++
+         /* We can release frames that do not end after the queue head.
+          * Frames with no timestamps are just passed through with no conditions.
+          * Frames are also passed through when there are no limiting streams.
+          */
+-        if (cmp <= 0 || ts == AV_NOPTS_VALUE || !sq->have_limiting) {
++        if (cmp <= 0 || early_release || ts == AV_NOPTS_VALUE || !sq->have_limiting) {
+             if (nb_samples &&
+                 (nb_samples != peek.f->nb_samples || !frame_is_aligned(sq, peek.f))) {
+                 int ret = receive_samples(sq, st, frame.f, nb_samples);
+@@ -556,10 +564,11 @@ static int receive_for_stream(SyncQueue *sq, unsigned int stream_idx,
+             }
+ 
+             av_log(sq->logctx, AV_LOG_DEBUG,
+-                   "sq: receive %u ts %s queue head %d ts %s\n", stream_idx,
++                   "sq: receive %u ts %s queue head %d ts %s%s\n", stream_idx,
+                    av_ts2timestr(frame_end(sq, frame, 0), &st->tb),
+                    sq->head_stream,
+-                   st_head ? av_ts2timestr(st_head->head_ts, &st_head->tb) : "N/A");
++                   st_head ? av_ts2timestr(st_head->head_ts, &st_head->tb) : "N/A",
++                   early_release ? " (early)" : "");
+ 
+             return 0;
+         }
+@@ -666,6 +675,13 @@ void sq_limit_frames(SyncQueue *sq, unsigned int stream_idx, uint64_t frames)
+         finish_stream(sq, stream_idx);
+ }
+ 
++void sq_early_release_buf(SyncQueue *sq, unsigned int stream_idx,
++                          int64_t buf_size_us)
++{
++    av_assert0(stream_idx < sq->nb_streams);
++    sq->streams[stream_idx].early_release_buf_us = buf_size_us;
++}
++
+ void sq_frame_samples(SyncQueue *sq, unsigned int stream_idx,
+                       int frame_samples)
+ {
+diff --git a/fftools/sync_queue.h b/fftools/sync_queue.h
+index 30b25a0..9b0bef8 100644
+--- a/fftools/sync_queue.h
++++ b/fftools/sync_queue.h
+@@ -71,6 +71,13 @@ int sq_add_stream(SyncQueue *sq, int limiting);
+ void sq_limit_frames(SyncQueue *sq, unsigned int stream_idx,
+                      uint64_t max_frames);
+ 
++/**
++ * Allow stream_idx to release its tail frame early once its own buffered
++ * duration reaches buf_size_us, without altering any other stream's head_ts.
++ */
++void sq_early_release_buf(SyncQueue *sq, unsigned int stream_idx,
++                          int64_t buf_size_us);
++
+ /**
+  * Set a constant output audio frame size, in samples. Can only be used with
+  * SYNC_QUEUE_FRAMES queues and audio streams.
