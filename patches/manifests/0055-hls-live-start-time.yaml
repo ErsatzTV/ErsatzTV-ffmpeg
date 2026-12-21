@@ -1,0 +1,48 @@
+id: hls-live-start-time
+patch: 0055-avformat-hls-start-live-streams-at-the-first-packet.patch
+based_on: n9.1
+status: local
+upstream:
+  issue: null                 # not reported yet; caused by 84bc576371, still in master 2026-12-21
+  commits: []
+dependencies: []
+platforms:
+  - all                       # hls demuxer; platform-independent
+reproducer: tests/hls-live-start-time.sh
+samples: []                   # the reproducer generates its inputs with lavfi
+failure_without_patch:
+  - "FAIL: start-time - start_time 1011.309978, expected about 1019; 0055 is missing"
+  - "FAIL: shallow-audio - 0 bytes of PCM for 4 s, expected 384000; 0055 is missing"
+  - "FAIL: shallow-video - 0 distinct frames in 4 s, expected about 120; 0055 is missing"
+  - "FAIL: deep-igndts - 0 distinct frames in 4 s, expected about 120; 0055 is missing"
+success_with_patch:
+  - "PASS: start-time - start_time 1019.317978 is in the first segment that is played"
+  - "PASS: shallow-audio - 384000 bytes of PCM for 4 s"
+  - "PASS: shallow-video - 116 distinct frames in 4 s"
+  - "PASS: deep-igndts - 117 distinct frames in 4 s"
+  - "PASS: seek - seek to 1006 starts at 1005.4"
+notes:
+  - "MECHANISM: since 84bc576371 (new in 9.x) the hls demuxer reports the start of the segment list as start_time for live playlists. Playback still starts live_start_index segments from the end (default 3), so start_time precedes the first packet by the duration of the skipped segments. fftools subtracts start_time, so the output starts with a gap of that length."
+  - "SYMPTOMS: an output with a -t shorter than the gap is empty and ffmpeg exits 0. With a gap above the 10 s discontinuity threshold, fftools often corrects the timestamps and hides the bug. With -fflags +igndts and H.264 B-frames it does not, and the output is empty or copies of the first frame (dup=1441 in a 15 s output with a 48 s gap; dup=1 with the patch)."
+  - "FIX: report the timestamp of the first packet as start_time for live playlists. first_timestamp stays at the start of the segment list, because find_timestamp_in_playlist() maps seek timestamps to segments with it. Restoring the older rule for first_timestamp too would send live seeks to the wrong segment; the seek case checks this."
+  - "SCOPE: EVENT playlists do not change. Their start_time and duration describe the whole segment list, and fate-hls-event-no-endlist tests that. Finished playlists start at the first segment, so they have no gap."
+  - "FATE: 84bc576371 changed the reference of fate-hls-live-no-endlist to the MD5 of no data. The patch restores the previous reference."
+last_verified:
+  version: n9.1
+  date: 2026-12-21
+  builds:
+    without_patch: n9.1-etv.dev.398c7356
+    with_patch: n9.1-etv.dev.d37b1366 (398c7356 + 0055)
+  how: >-
+    Ran patches/tests/hls-live-start-time.sh with the CI builds. Without the
+    patch, 4 of 5 cases failed on Linux x86_64 and Windows x86_64 (seek passes
+    with and without it). With the patch, all 5 passed on Linux x86_64, Linux
+    aarch64 (RK3588), Windows 11 x86_64 (Intel N150) and macOS arm64 (Apple
+    M1). QSV on the N150 (h264_qsv decode, vpp_qsv, h264_qsv encode, +igndts,
+    11 x 6 s live H.264 playlist, -t 15): 0 frames without the patch, 448
+    distinct frames with it. With a local software build on Linux x86_64: a
+    live playlist with a separate audio rendition gave 0 frames without the
+    patch and 120 with it, and scripts/fate-sweep.sh ran 6083 tests, 0 failed,
+    0 new failures. Not tested: macOS x86_64, and hardware decoders other than
+    QSV.
+remove_when: "Upstream reports a start_time for live playlists that is not before the first packet"
