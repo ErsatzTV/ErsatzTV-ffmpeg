@@ -1,0 +1,88 @@
+Since 84bc576371 ("avformat/hls: set stream start_time for all playlist
+types") the demuxer reports the start of the segment list as start_time for
+live playlists too. Playback of a live playlist still starts
+live_start_index segments from the end, so start_time is before the first
+packet by the duration of all the segments in between.
+
+fftools subtracts start_time from the timestamps, so the output starts with a
+gap of that length. An output with a -t shorter than the gap is empty, and
+ffmpeg exits with 0:
+
+  frame=    0 fps=0.0 q=0.0 Lsize=       0KiB time=N/A bitrate=N/A
+
+With -fflags +igndts and B-frames, the video can instead be copies of the
+first frame until the gap is over. The commit also changed the reference of
+fate-hls-live-no-endlist to d41d8cd98f00b204e9800998ecf8427e, the MD5 of no
+data.
+
+Report the timestamp of the first packet as start_time for live playlists, as
+before. Keep first_timestamp at the start of the segment list: seeking maps
+timestamps to segments with it, so seeks to earlier segments of a live
+playlist still work. EVENT playlists do not change; their start_time and
+duration describe the whole segment list.
+
+diff --git a/libavformat/hls.c b/libavformat/hls.c
+--- a/libavformat/hls.c
++++ b/libavformat/hls.c
+@@ -269,6 +269,7 @@ typedef struct HLSContext {
+     int64_t first_timestamp;
+     struct playlist *first_timestamp_pls;
+     int first_timestamp_locked;
++    int64_t start_time; ///< start_time reported for the streams
+     int64_t cur_timestamp;
+     AVIOInterruptCB *interrupt_callback;
+     AVDictionary *avio_opts;
+@@ -2413,8 +2414,8 @@ static int update_streams_from_subdemuxe
+             return err;
+ 
+         /* Match the start_time of streams created before playback began. */
+-        if (c->first_timestamp != AV_NOPTS_VALUE)
+-            st->start_time = av_rescale_q(c->first_timestamp,
++        if (c->start_time != AV_NOPTS_VALUE)
++            st->start_time = av_rescale_q(c->start_time,
+                                           AV_TIME_BASE_Q, st->time_base);
+ 
+         if (ist->codecpar->codec_id == AV_CODEC_ID_TIMED_ID3) {
+@@ -2482,6 +2483,7 @@ static int hls_read_header(AVFormatConte
+     c->first_timestamp = AV_NOPTS_VALUE;
+     c->first_timestamp_pls = NULL;
+     c->first_timestamp_locked = 0;
++    c->start_time = AV_NOPTS_VALUE;
+     c->cur_timestamp = AV_NOPTS_VALUE;
+ 
+     if ((ret = ffio_copy_url_options(s->pb, &c->avio_opts)) < 0)
+@@ -2953,6 +2955,7 @@ static int hls_read_packet(AVFormatConte
+                     int64_t ts = av_rescale_q(pls->pkt->pts != AV_NOPTS_VALUE ?
+                                               pls->pkt->pts : pls->pkt->dts,
+                                               get_timebase(pls), AV_TIME_BASE_Q);
++                    int64_t start_time = ts;
+ 
+                     for (int64_t k = 0; k < seg_idx && k < pls->n_segments; k++)
+                         ts = av_sat_sub64(ts, pls->segments[k]->duration);
+@@ -2981,9 +2984,13 @@ static int hls_read_packet(AVFormatConte
+                         pls->ts_offset = av_sat_sub64(ts, c->first_timestamp);
+ 
+                     if (adjusted) {
++                        /* Live playback starts near the end of the segment
++                         * list. A start_time before the first packet is a gap
++                         * for callers that subtract it from the timestamps. */
++                        c->start_time = pls->type == PLS_TYPE_EVENT ? ts : start_time;
+                         for (unsigned k = 0; k < s->nb_streams; k++)
+                             s->streams[k]->start_time =
+-                                av_rescale_q(c->first_timestamp, AV_TIME_BASE_Q,
++                                av_rescale_q(c->start_time, AV_TIME_BASE_Q,
+                                              s->streams[k]->time_base);
+                         av_log(s, AV_LOG_DEBUG,
+                                "First timestamp %"PRId64" from playlist %d\n",
+diff --git a/tests/fate/hlsenc.mak b/tests/fate/hlsenc.mak
+--- a/tests/fate/hlsenc.mak
++++ b/tests/fate/hlsenc.mak
+@@ -10,7 +10,7 @@ fate-hls-live-no-endlist: CLEANFILES = t
+ fate-hls-live-no-endlist: SRC = $(TARGET_PATH)/tests/data/live_no_endlist.m3u8
+ fate-hls-live-no-endlist: CMD = md5 -i $(SRC) -af hdcd=process_stereo=false -t 6 -f s24le
+ fate-hls-live-no-endlist: CMP = oneline
+-fate-hls-live-no-endlist: REF = d41d8cd98f00b204e9800998ecf8427e
++fate-hls-live-no-endlist: REF = e038bb8e65d4c1745b9b3ed643e607a3
+ 
+ tests/data/event_no_endlist.m3u8: ffmpeg$(PROGSSUF)$(EXESUF) | tests/data
+ 	$(M)$(TARGET_EXEC) $(TARGET_PATH)/$< -nostdin \
