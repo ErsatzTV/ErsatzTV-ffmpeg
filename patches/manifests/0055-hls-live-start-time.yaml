@@ -32,14 +32,17 @@ last_verified:
   date: 2026-12-21
   builds:
     without_patch: n9.1-etv.dev.398c7356
-    with_patch: n9.1 + 0001..0055 (Linux x86_64)
+    with_patch: n9.1-etv.dev.d37b1366 (398c7356 + 0055)
   how: >-
-    Ran patches/tests/hls-live-start-time.sh on Linux x86_64: 4 of 5 cases
-    failed on n9.1-etv.dev.398c7356 and on stock n9.1 (seek passes on both),
-    all 5 passed on the patched build. Also checked a live playlist with a
-    separate audio rendition (0 frames without the patch, 120 with it) and an
-    11 x 6 s live H.264 playlist with +igndts (dup=1443 without the patch,
-    dup=3 with it). Ran scripts/fate-sweep.sh on Linux x86_64: 6083 tests, 0
-    failed, 0 new failures. The patched build is a local build with software
-    codecs. Not tested: Windows, macOS, arm64 and hardware decoders.
+    Ran patches/tests/hls-live-start-time.sh with the CI builds. Without the
+    patch, 4 of 5 cases failed on Linux x86_64 and Windows x86_64 (seek passes
+    with and without it). With the patch, all 5 passed on Linux x86_64, Linux
+    aarch64 (RK3588), Windows 11 x86_64 (Intel N150) and macOS arm64 (Apple
+    M1). QSV on the N150 (h264_qsv decode, vpp_qsv, h264_qsv encode, +igndts,
+    11 x 6 s live H.264 playlist, -t 15): 0 frames without the patch, 448
+    distinct frames with it. With a local software build on Linux x86_64: a
+    live playlist with a separate audio rendition gave 0 frames without the
+    patch and 120 with it, and scripts/fate-sweep.sh ran 6083 tests, 0 failed,
+    0 new failures. Not tested: macOS x86_64, and hardware decoders other than
+    QSV.
 remove_when: "Upstream reports a start_time for live playlists that is not before the first packet"
