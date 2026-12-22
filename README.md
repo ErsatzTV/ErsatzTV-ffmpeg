@@ -144,6 +144,10 @@ Default SemVer tools do not sort these tags correctly. For Renovate, use regex v
 
 Make sure that your tool sorts `9.1-10` after `9.1-9`, and `9.1-1` after `8.1.2-12`.
 
+## Experimental rendering
+
+- [Direct NV12 output](docs/direct-nv12.md) is an explicit Intel-validated VAAPI/Vulkan opt-in; other drivers and modifiers remain unverified.
+
 ## Build and release
 
 - [Build](docs/building.md) the docker images and the native builds.
